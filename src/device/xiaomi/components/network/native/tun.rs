@@ -78,6 +78,19 @@ impl AsyncWrite for MiWearTunDevice {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize>> {
+        // 先占到出口通道的位置再记账：Pending 时协议栈会带着同一包再来一次，
+        // 以前每次进来都先计流量、写抓包，背压时同一包会被记好几遍。
+        match self.tx_send.poll_reserve(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(Error::new(
+                    ErrorKind::BrokenPipe,
+                    "network egress channel closed",
+                )));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
+
         let outbound = buf.to_vec();
         #[cfg(debug_assertions)]
         log::debug!(
@@ -100,23 +113,13 @@ impl AsyncWrite for MiWearTunDevice {
                 log::warn!("[MiWearTunDevice] failed to capture outbound packet: {err}");
             }
         }
-        match self.tx_send.poll_reserve(cx) {
-            Poll::Ready(Ok(())) => {
-                if let Err(_) = self.tx_send.send_item(outbound) {
-                    Poll::Ready(Err(Error::new(
-                        ErrorKind::BrokenPipe,
-                        "network egress channel closed",
-                    )))
-                } else {
-                    Poll::Ready(Ok(buf.len()))
-                }
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(Error::new(
+        if self.tx_send.send_item(outbound).is_err() {
+            return Poll::Ready(Err(Error::new(
                 ErrorKind::BrokenPipe,
                 "network egress channel closed",
-            ))),
-            Poll::Pending => Poll::Pending,
+            )));
         }
+        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {

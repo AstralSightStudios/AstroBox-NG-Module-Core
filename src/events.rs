@@ -37,7 +37,9 @@ pub enum CoreEvent {
     SharedLinkDetected(SharedLinkDetected),
 }
 
-const EVENT_CHANNEL_CAPACITY: usize = 64;
+// 订阅者（app 的事件桥、资源包会话）处理慢一点时，64 条很快就会被挤掉：Lagged 一次就是
+// 一串手环发来的 Interconnect 消息直接丢失，快应用那边的握手/请求就再也等不到回应。
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 static EVENT_BUS: OnceCell<broadcast::Sender<CoreEvent>> = OnceCell::new();
 

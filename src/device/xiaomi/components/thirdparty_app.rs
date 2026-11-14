@@ -65,6 +65,13 @@ impl ThirdpartyAppSystem {
     }
 
     fn handle_basic_info(&mut self, basic_info: protocol::BasicInfo) {
+        // 快应用打开 Interconnect 连接时手环会来问一次。宿主这边一律答「已连接」：插件可能
+        // 还没登记，消息会先在 pluginsystem 里暂存，插件登记后补投并再主动推一次状态。
+        log::info!(
+            "[ThirdpartyAppSystem] {} asks whether the phone side of {} is running; answering connected",
+            self.owner_id,
+            basic_info.package_name
+        );
         let info_for_sync = basic_info.clone();
 
         if let Err(err) = self.enqueue_request(build_thirdparty_app_sync_status(
