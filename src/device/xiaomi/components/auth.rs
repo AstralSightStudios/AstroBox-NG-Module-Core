@@ -13,11 +13,25 @@ use pb::xiaomi::protocol::WearPacket;
 use prost::Message;
 use sha2::Sha256;
 use tokio::sync::oneshot;
+#[cfg(test)]
+use std::time::Duration;
+
+/// 认证途中 L1 会话被重置（设备主动重开会话、重传超限、发送失败）的话，在途的认证包会被
+/// SAR 整批丢掉，设备再也不会回。最多重发几次第一步，再不行就让认证直接失败。
+const MAX_AUTH_RESTARTS: u8 = 2;
+
+/// 前端按这段文字识别「AuthKey 不对」（web `isAuthHmacMismatchError`），别改。
+const AUTH_HMAC_MISMATCH: &str = "Auth HMAC mismatch";
 
 #[derive(Component)]
 pub struct AuthSystem {
     owner_id: String,
     auth_wait: Mutex<Option<oneshot::Sender<anyhow::Result<()>>>>,
+    /// 本次认证已经因为会话重置重发过几次第一步
+    restarts: u8,
+    /// 重发第一步后，设备对上一轮 nonce 的迟到回包还可能到达，按新 nonce 校验必然对不上。
+    /// 每重发一次放过一个这样的回包，不能把它当成 AuthKey 错误。
+    stale_replies_allowed: u8,
 }
 
 impl Default for AuthSystem {
@@ -32,6 +46,8 @@ impl AuthSystem {
         Self {
             owner_id,
             auth_wait: Mutex::new(None),
+            restarts: 0,
+            stale_replies_allowed: 0,
         }
     }
 
@@ -40,6 +56,57 @@ impl AuthSystem {
             bail_site!("auth flow already in progress");
         }
 
+        let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
+        *self.auth_wait.lock() = Some(tx);
+        self.restarts = 0;
+        self.stale_replies_allowed = 0;
+
+        if let Err(err) = self.send_step_1() {
+            self.auth_wait.lock().take();
+            return Err(err);
+        }
+
+        Ok(rx)
+    }
+
+    /// L1 会话被重置、在途数据全部作废时由 [`crate::device::xiaomi::fail_all_device_slots`] 调用。
+    /// 正在认证就换个新 nonce 从第一步重来（设备那边会话也清空了，旧的半截认证不会再有回包）；
+    /// 重来次数用完、或者重发本身失败，就把这次的错误交给认证等待方。
+    pub fn on_link_reset(&mut self, err: &anyhow::Error) {
+        let waiting = self
+            .auth_wait
+            .lock()
+            .as_ref()
+            .is_some_and(|waiter| !waiter.is_closed());
+        if !waiting {
+            return;
+        }
+        if self.restarts < MAX_AUTH_RESTARTS {
+            self.restarts += 1;
+            log::warn!(
+                "[XiaomiDevice.Auth] L1 session reset during authentication ({err:#}); restarting authentication ({}/{})",
+                self.restarts,
+                MAX_AUTH_RESTARTS
+            );
+            match self.send_step_1() {
+                Ok(()) => {
+                    self.stale_replies_allowed = self.stale_replies_allowed.saturating_add(1);
+                    return;
+                }
+                Err(send_err) => {
+                    log::warn!("[XiaomiDevice.Auth] failed to restart authentication: {send_err:?}");
+                }
+            }
+        }
+        if let Some(waiter) = self.auth_wait.lock().take() {
+            let _ = waiter.send(Err(anyhow_site!(
+                "Authentication interrupted by an L1 session reset: {err:#}"
+            )));
+        }
+    }
+
+    /// 生成新的手机 nonce、清掉上一轮的会话密钥，发出认证第一步（AuthAppVerify）。
+    fn send_step_1(&self) -> anyhow::Result<()> {
         let nonce = crate::tools::generate_random_bytes(16);
 
         let nonce_clone = nonce.clone();
@@ -53,9 +120,6 @@ impl AuthSystem {
         })
         .map_err(|err| anyhow_site!("failed to update auth component nonce: {err:?}"))?;
 
-        let (tx, rx) = oneshot::channel::<anyhow::Result<()>>();
-        *self.auth_wait.lock() = Some(tx);
-
         let app_device_id = with_device_component_mut::<AuthComponent, _, _>(
             self.owner_id.clone(), |comp| comp.app_device_id.clone(),
         ).map_err(|err| anyhow_site!("failed to read app device ID: {err:?}"))?;
@@ -68,12 +132,9 @@ impl AuthSystem {
             }
             dev.sar.lock().enqueue(L2Packet::pb_write(packet).to_bytes());
         })
-        .map_err(|err| {
-            self.auth_wait.lock().take();
-            anyhow_site!("failed to send auth step 1 packet: {err:?}")
-        })?;
+        .map_err(|err| anyhow_site!("failed to send auth step 1 packet: {err:?}"))?;
 
-        Ok(rx)
+        Ok(())
     }
 
     pub async fn start_auth(&mut self) -> anyhow::Result<()> {
@@ -150,6 +211,15 @@ impl L2PbExt for AuthSystem {
                                             let _ = waiter.send(Err(anyhow_err));
                                         }
                                     }
+                                }
+                                Err(err)
+                                    if self.stale_replies_allowed > 0
+                                        && format!("{err:#}").contains(AUTH_HMAC_MISMATCH) =>
+                                {
+                                    self.stale_replies_allowed -= 1;
+                                    log::warn!(
+                                        "Ignoring a device verify that does not match the current nonce; it most likely answers the step 1 sent before the session reset"
+                                    );
                                 }
                                 Err(err) => {
                                     log::warn!("Auth device verify failed: {err:?}");
@@ -304,9 +374,7 @@ fn build_auth_step_2(
     mac.update(&p_random_vec);
     let expect = mac.finalize().into_bytes();
     if w_sign.as_slice() != &expect[..] {
-        return Err(anyhow_site!(
-            "Auth HMAC mismatch, This usually means your AuthKey is wrong."
-        ));
+        return Err(anyhow_site!("{AUTH_HMAC_MISMATCH}, This usually means your AuthKey is wrong."));
     }
 
     // encryptedSigns (HMAC) ---
@@ -428,6 +496,90 @@ fn kdf_miwear(secret_key: &[u8; 16], phone_nonce: &[u8; 16], watch_nonce: &[u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ensure_test_ecs() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| crate::ecs::init_runtime_default());
+    }
+
+    async fn spawn_auth_device(addr: &'static str) {
+        let handle = tokio::runtime::Handle::current();
+        crate::ecs::with_rt_mut(move |rt| {
+            let dev = XiaomiDevice::new(
+                handle,
+                "test".into(),
+                addr.into(),
+                String::new(),
+                2,
+                ConnectType::SPP,
+                false,
+                crate::device::xiaomi::config::XiaomiDeviceConfig::default(),
+                |_frames| async { Ok::<(), crate::device::xiaomi::SendError>(()) },
+            );
+            rt.spawn_device(
+                addr.into(),
+                (
+                    dev,
+                    AuthComponent::new("00112233445566778899aabbccddeeff".into()),
+                    AuthSystem::new(addr.into()),
+                ),
+            );
+        })
+        .await;
+    }
+
+    async fn current_nonce(addr: &'static str) -> Vec<u8> {
+        crate::ecs::with_rt_mut(move |rt| {
+            rt.component_ref::<AuthComponent>(addr)
+                .map(|comp| comp.random_bytes.clone())
+                .unwrap()
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_reset_during_auth_restarts_with_a_fresh_nonce_then_gives_up() {
+        ensure_test_ecs();
+        let addr = "auth-link-reset-test";
+        spawn_auth_device(addr).await;
+
+        let mut rx = crate::ecs::with_rt_mut(move |rt| {
+            rt.with_device_mut(addr, |world, entity| {
+                world.get_mut::<AuthSystem>(entity).unwrap().prepare_auth()
+            })
+            .unwrap()
+        })
+        .await
+        .unwrap();
+
+        let mut nonce = current_nonce(addr).await;
+        for _ in 0..MAX_AUTH_RESTARTS {
+            crate::device::xiaomi::fail_all_device_slots(addr, anyhow::anyhow!("session reset")).await;
+            let next = current_nonce(addr).await;
+            assert_ne!(next, nonce, "each restart sends step 1 again with a new nonce");
+            nonce = next;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut rx).await.is_err(),
+                "the waiter keeps waiting while restarts remain"
+            );
+        }
+
+        crate::device::xiaomi::fail_all_device_slots(addr, anyhow::anyhow!("session reset")).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("the waiter is failed once restarts run out")
+            .expect("the sender is not dropped");
+        let err = result.expect_err("authentication fails");
+        assert!(format!("{err:#}").contains("L1 session reset"));
+
+        crate::ecs::with_rt_mut(move |rt| rt.remove_device(addr)).await;
+    }
+
+    #[test]
+    fn auth_failure_text_still_matches_the_frontend_check() {
+        // web `isAuthHmacMismatchError` 用 /auth[\s_-]*hmac[\s_-]*mismatch/i 识别
+        assert!(AUTH_HMAC_MISMATCH.eq_ignore_ascii_case("auth hmac mismatch"));
+    }
 
     fn verified_auth() -> AuthComponent {
         let mut auth = AuthComponent::new(String::new());

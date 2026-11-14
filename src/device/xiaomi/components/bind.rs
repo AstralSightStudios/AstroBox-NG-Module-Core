@@ -158,6 +158,16 @@ impl BindSystem {
         }).map_err(|err| anyhow::anyhow!("Could not send binding packet: {err:?}"))
     }
 
+    /// L1 会话被重置、在途数据作废：正在绑定就以这个错误结束。
+    pub fn fail_pending(&mut self, err: &anyhow::Error) {
+        if self.waiter.is_none() {
+            return;
+        }
+        self.finish(Err(anyhow::anyhow!(
+            "Local binding interrupted by an L1 session reset: {err:#}"
+        )));
+    }
+
     fn finish(&mut self, result: anyhow::Result<()>) {
         self.stage = Stage::Idle;
         self.exchange = None;

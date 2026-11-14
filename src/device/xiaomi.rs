@@ -207,6 +207,14 @@ pub async fn fail_all_device_slots(device_id: &str, err: anyhow::Error) {
     let dev_id = device_id.to_string();
     crate::ecs::with_rt_mut(move |rt| {
         let _ = rt.with_device_mut(&dev_id, |world, entity| {
+            // 认证/绑定的回包同样跟着在途数据一起没了：认证换个 nonce 重来，绑定（要用户在手环上
+            // 确认，重来会让手环那边再弹一次）直接失败。以前它们不在这里，只能干等 app 侧 30s 超时。
+            if let Some(mut sys) = world.get_mut::<components::auth::AuthSystem>(entity) {
+                sys.on_link_reset(&err);
+            }
+            if let Some(mut sys) = world.get_mut::<components::bind::BindSystem>(entity) {
+                sys.fail_pending(&err);
+            }
             if let Some(mut sys) = world.get_mut::<components::info::InfoSystem>(entity) {
                 sys.fail_waiters(&err);
             }
