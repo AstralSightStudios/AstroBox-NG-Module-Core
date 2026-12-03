@@ -711,7 +711,9 @@ pub async fn set_module_enabled(
 }
 
 /// Activate an installed, enabled module through the native Supervisor.
-/// A queued or failed request does not establish that the module is active.
+/// Returns `Ok` for `Completed` (live now) and `RebootRequired` (restart needed
+/// before the module can reload); other results return an error with the
+/// device's diagnostic error code when available.
 pub async fn activate_module_cpc2(addr: &str, module_id: &str) -> Result<Cpc2Response, String> {
     let response = request(
         addr,
@@ -720,7 +722,18 @@ pub async fn activate_module_cpc2(addr: &str, module_id: &str) -> Result<Cpc2Res
         std::time::Duration::from_secs(30),
     )
     .await?;
-    if response.result != CanopusResult::Completed {
+    if !matches!(
+        response.result,
+        CanopusResult::Completed | CanopusResult::RebootRequired
+    ) {
+        if let Ok(info) = get_device_info(addr).await {
+            if info.error_code != 0 {
+                return Err(format!(
+                    "Canopus activation returned {:?} (error {})",
+                    response.result, info.error_code as i32
+                ));
+            }
+        }
         return Err(format!("Canopus activation returned {:?}", response.result));
     }
     Ok(response)
