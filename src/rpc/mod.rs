@@ -178,3 +178,21 @@ pub(crate) fn emit(progress: &Option<Progress>, value: impl serde::Serialize) {
         }
     }
 }
+
+/// Native callers own the reader. Its contents never cross the JSON RPC boundary.
+pub async fn install_quick_app_reader(
+    addr: &str,
+    reader: impl crate::device::xiaomi::components::mass_source::Reader + 'static,
+    progress: Progress,
+) -> anyhow::Result<()> {
+    use crate::device::xiaomi::components::{install::InstallSystem, mass_source::MassSource};
+    let source = MassSource::new(reader)?;
+    let task = with_component::<InstallSystem, _, _>(addr, "Install system", move |sys| {
+        sys.send_quick_app_source(
+            source,
+            Arc::new(move |pg| emit(&Some(progress.clone()), pg)),
+        )
+    })
+    .await?;
+    task.await
+}

@@ -11,7 +11,8 @@ use tokio::sync::oneshot;
 use crate::asyncrt::{Duration, timeout, universal_block_on};
 use crate::device::xiaomi::components::{
     info::InfoSystem,
-    mass::{SendMassCallbackData, send_file_for_owner_with_slice_hint},
+    mass::{SendMassCallbackData, send_source},
+    mass_source::MassSource,
     resource::ResourceSystem,
 };
 use crate::device::xiaomi::config::{InstallConfig, ResConfig};
@@ -130,6 +131,41 @@ impl InstallSystem {
                 .map_err(|err| anyhow_site!("failed to set watchface id: {}", err))?;
         }
 
+        self.start_install(
+            r#type,
+            file_data,
+            None,
+            package_name,
+            progress_cb,
+            watchface_id,
+        )
+    }
+
+    pub fn send_quick_app_source(
+        &mut self,
+        source: MassSource,
+        progress: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+    ) -> Result<InstallFuture> {
+        self.start_install(
+            MassDataType::ThirdPartyApp,
+            Vec::new(),
+            Some(source),
+            Some("a.b.c"),
+            progress,
+            None,
+        )
+    }
+
+    fn start_install(
+        &mut self,
+        r#type: MassDataType,
+        file_data: Vec<u8>,
+        source: Option<MassSource>,
+        package_name: Option<&str>,
+        progress_cb: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+        watchface_id: Option<&str>,
+    ) -> Result<InstallFuture> {
+        let owner = self.owner_id.clone();
         let (prepare_tx, prepare_rx) = oneshot::channel::<Result<PrepareAck>>();
         let (result_tx_opt, result_rx_opt) = match r#type {
             MassDataType::NotificationIcon => (None, None),
@@ -204,7 +240,11 @@ impl InstallSystem {
                 MassDataType::ThirdPartyApp => {
                     let pkg =
                         package_name.context("package_name is required for third-party app")?;
-                    build_thirdparty_app_install_request(pkg, 114514, file_data.len())
+                    build_thirdparty_app_install_request(
+                        pkg,
+                        114514,
+                        source.as_ref().map_or(file_data.len(), |s| s.len),
+                    )
                 }
             })
         })();
@@ -258,9 +298,9 @@ impl InstallSystem {
                     bail_site!("install prepare failed with status: {:?}", prepare_enum);
                 }
 
-                send_file_for_owner_with_slice_hint(
+                send_source(
                     owner_for_future.clone(),
-                    file_data,
+                    source.unwrap_or_else(|| MassSource::bytes(file_data)),
                     r#type,
                     prepare.expected_slice_length.map(|len| len as usize),
                     move |d| (progress_cb_future)(d),

@@ -34,20 +34,30 @@ pub struct VivoQuickAppManifest {
 }
 
 pub fn parse_vivo_quick_app_manifest(rpk_bytes: &[u8]) -> anyhow::Result<VivoQuickAppManifest> {
-    let cursor = Cursor::new(rpk_bytes);
+    read_vivo_quick_app_manifest(Cursor::new(rpk_bytes))
+}
+
+pub fn read_vivo_quick_app_manifest(
+    cursor: impl std::io::Read + std::io::Seek,
+) -> anyhow::Result<VivoQuickAppManifest> {
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|err| anyhow_site!("vivo quick-app rpk is not a zip: {err}"))?;
     let mut manifest_text = String::new();
     {
         use std::io::Read as _;
-        let mut entry = archive
+        let entry = archive
             .by_name("manifest.json")
             .map_err(|err| anyhow_site!("vivo quick-app rpk missing manifest.json: {err}"))?;
         entry
+            .take(1024 * 1024 + 1)
             .read_to_string(&mut manifest_text)
             .map_err(|err| anyhow_site!("vivo quick-app rpk manifest.json read failed: {err}"))?;
     }
 
+    anyhow::ensure!(
+        manifest_text.len() <= 1024 * 1024,
+        "manifest.json too large"
+    );
     #[derive(Deserialize)]
     struct ManifestRaw {
         #[serde(default)]

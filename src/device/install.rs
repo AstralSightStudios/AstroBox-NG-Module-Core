@@ -8,13 +8,13 @@ use crate::{
             components::{
                 file_v2_transfer::{
                     FileV2SendParams, FileV2SendProgress, ProgressCb, compute_file_id_v2,
-                    send_file_v2,
+                    reader_file_id, send_file_reader, send_file_v2,
                 },
                 install::{InstallSystem as VivoInstallSystem, VivoQuickAppInstallRequest},
                 ota::{OtaBtClearRequest, OtaSystem as VivoOtaSystem},
                 thirdparty_app::ThirdpartyAppSystem as VivoThirdpartyAppSystem,
             },
-            quickapp_manifest::parse_vivo_quick_app_manifest,
+            quickapp_manifest::read_vivo_quick_app_manifest,
         },
     },
 };
@@ -208,15 +208,31 @@ pub async fn install_vivo_quick_app_local(
     version_code_override: Option<i32>,
     progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> anyhow::Result<()> {
-    if rpk_data.is_empty() {
-        bail_site!("vivo quick-app install: rpk_data is empty");
-    }
+    install_vivo_quick_app_reader(
+        addr,
+        std::io::Cursor::new(rpk_data),
+        app_id_override,
+        file_name_override,
+        version_code_override,
+        progress_cb,
+    )
+    .await
+}
+
+pub async fn install_vivo_quick_app_reader(
+    addr: String,
+    mut rpk_data: impl std::io::Read + std::io::Seek + Send,
+    app_id_override: Option<String>,
+    file_name_override: Option<String>,
+    version_code_override: Option<i32>,
+    progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+) -> anyhow::Result<()> {
     if device_kind(&addr).await? != DeviceKind::Vivo {
         bail_site!("install_vivo_quick_app_local can only be used with vivo devices");
     }
 
     // 从 rpk manifest.json 抽 appId / versionCode；override 覆盖（前端可显式传）。
-    let manifest = parse_vivo_quick_app_manifest(&rpk_data).map_err(|err| {
+    let manifest = read_vivo_quick_app_manifest(&mut rpk_data).map_err(|err| {
         anyhow_site!(
             "vivo quick-app install: failed to parse rpk manifest.json (need appId): {err:#}"
         )
@@ -233,20 +249,7 @@ pub async fn install_vivo_quick_app_local(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{app_id}.rpk"));
 
-    let file_md5 = compute_file_md5_hex(&rpk_data);
-
-    log::info!(
-        "[VivoDevice.QuickApp] resolved manifest package={} name={} version={} version_code={} size={} md5={}",
-        manifest.package,
-        manifest.name,
-        manifest.version_name,
-        manifest.version_code,
-        rpk_data.len(),
-        file_md5
-    );
-
-    // ---- 1. file_v2 push 到 /sdcard/apps/apparch/{appId}.rpk ----
-    let file_id = compute_file_id_v2(&rpk_data);
+    let file_id = reader_file_id(&mut rpk_data)?;
     let bridge: Option<ProgressCb> = progress_cb.as_ref().map(|cb| {
         let cb = cb.clone();
         let mapped: Arc<dyn Fn(FileV2SendProgress) + Send + Sync> =
@@ -261,7 +264,7 @@ pub async fn install_vivo_quick_app_local(
         extra: None,
         setup_timeout_ms: 10_000,
     };
-    send_file_v2(addr.clone(), params, rpk_data, bridge).await?;
+    send_file_reader(addr.clone(), params, rpk_data, bridge).await?;
 
     log::info!(
         "[VivoDevice.QuickApp] file transfer complete addr={} app_id={} file_name={} file_id={}; sending V1 local install commit",
@@ -291,21 +294,6 @@ pub async fn install_vivo_quick_app_local(
         version_code
     );
     Ok(())
-}
-
-/// 计算字节流的 MD5 hex（小写，32 字符），与 jadx `wAppBean.getFileMd5()` 在云端
-/// 接到的格式对齐。
-fn compute_file_md5_hex(bytes: &[u8]) -> String {
-    use md5::{Digest, Md5};
-    let mut hasher = Md5::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(32);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{:02x}", b);
-    }
-    out
 }
 
 async fn device_kind(addr: &str) -> anyhow::Result<DeviceKind> {

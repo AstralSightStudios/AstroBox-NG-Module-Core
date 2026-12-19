@@ -336,18 +336,41 @@ pub async fn send_file_v2(
     payload: Vec<u8>,
     progress_cb: Option<ProgressCb>,
 ) -> anyhow::Result<()> {
-    if payload.is_empty() {
-        bail_site!("vivo file_v2: payload is empty");
-    }
-    if payload.len() > MAX_FILE_SIZE {
-        bail_site!(
-            "vivo file_v2: payload too large ({} bytes, max {})",
-            payload.len(),
-            MAX_FILE_SIZE
-        );
-    }
+    send_file_reader(
+        device_addr,
+        params,
+        std::io::Cursor::new(payload),
+        progress_cb,
+    )
+    .await
+}
 
-    let total_size = payload.len();
+pub fn reader_file_id(reader: &mut (impl std::io::Read + std::io::Seek)) -> anyhow::Result<String> {
+    reader.rewind()?;
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+    let mut digest = crc.digest();
+    let mut buf = zeroize::Zeroizing::new(vec![0; 65536]);
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
+    Ok(format!("{:08x}", digest.finalize()))
+}
+
+pub async fn send_file_reader(
+    device_addr: String,
+    params: FileV2SendParams,
+    mut payload: impl std::io::Read + std::io::Seek + Send,
+    progress_cb: Option<ProgressCb>,
+) -> anyhow::Result<()> {
+    let total_size = usize::try_from(payload.seek(std::io::SeekFrom::End(0))?)?;
+    if total_size == 0 || total_size > MAX_FILE_SIZE {
+        bail_site!("vivo file_v2: invalid size: {}", total_size);
+    }
+    let mut buffer = zeroize::Zeroizing::new(Vec::new());
     let total_size_i32 = i32::try_from(total_size)
         .map_err(|_| anyhow_site!("vivo file_v2: file size overflows i32: {}", total_size))?;
 
@@ -485,9 +508,10 @@ pub async fn send_file_v2(
             None
         };
 
-        let chunk_start = offset as usize;
-        let chunk_end = chunk_start + chunk_len;
-        let chunk_data = &payload[chunk_start..chunk_end];
+        payload.seek(std::io::SeekFrom::Start(offset))?;
+        buffer.resize(chunk_len, 0);
+        payload.read_exact(&mut buffer)?;
+        let chunk_data = buffer.as_slice();
         let send_payload = SendRequestV2 {
             file_id: &params.file_id,
             offset: offset as i64,
@@ -624,6 +648,14 @@ async fn send_one(device_addr: &str, message: VscpMessage) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::compute_file_id_v2;
+
+    #[test]
+    fn stream_crc_matches_original_file_id() {
+        let mut data = std::io::Cursor::new(vec![42u8; 165537]);
+        data.set_position(982);
+        let expected = compute_file_id_v2(data.get_ref());
+        assert_eq!(super::reader_file_id(&mut data).unwrap(), expected);
+    }
 
     #[test]
     fn file_id_matches_java_crc32_lower_hex_8() {

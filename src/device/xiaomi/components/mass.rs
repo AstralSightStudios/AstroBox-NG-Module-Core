@@ -20,7 +20,7 @@ use crate::device::xiaomi::XiaomiDevice;
 use crate::device::xiaomi::config::MassConfig;
 use crate::device::xiaomi::packet::{
     self,
-    mass::{MassDataType, MassPacket, ReverseMassPacket},
+    mass::{MassDataType, ReverseMassPacket},
     v2::layer2::{L2Channel, L2OpCode, L2Packet},
 };
 use crate::device::xiaomi::system::{XiaomiSystemExt, register_xiaomi_system_ext_on_l2packet};
@@ -398,8 +398,28 @@ pub async fn send_file_for_owner_with_slice_hint<F>(
 where
     F: Fn(SendMassCallbackData) + Send + Sync,
 {
-    let file_md5 = crate::tools::calc_md5(&file_data);
-    let file_len = file_data.len();
+    send_source(
+        owner_id,
+        super::mass_source::MassSource::bytes(file_data),
+        data_type,
+        slice_length_hint,
+        progress_cb,
+    )
+    .await
+}
+
+pub(super) async fn send_source<F>(
+    owner_id: String,
+    file_data: super::mass_source::MassSource,
+    data_type: MassDataType,
+    slice_length_hint: Option<usize>,
+    progress_cb: F,
+) -> Result<()>
+where
+    F: Fn(SendMassCallbackData) + Send + Sync,
+{
+    let file_md5 = file_data.md5.clone();
+    let file_len = file_data.len;
     let profiler = get_transport_profiler(&owner_id).await;
     log::info!("Building MASS Prepare response listener...");
 
@@ -544,7 +564,7 @@ where
 {
     send_file_for_owner_with_slice_length(
         owner_id,
-        file_data,
+        super::mass_source::MassSource::bytes(file_data),
         data_type,
         expected_slice_length,
         0,
@@ -555,7 +575,7 @@ where
 
 async fn send_file_for_owner_with_slice_length<F>(
     owner_id: String,
-    file_data: Vec<u8>,
+    file_data: super::mass_source::MassSource,
     data_type: MassDataType,
     expected_slice_length: usize,
     sent_length: usize,
@@ -570,7 +590,7 @@ where
         bail_site!("Device reported expected_slice_length of 0, cannot proceed.");
     }
 
-    let file_len = file_data.len();
+    let file_len = file_data.len;
     let sent_length = sent_length.min(file_len);
 
     let progress_base = if file_len == 0 {
@@ -579,8 +599,8 @@ where
         (sent_length as f32 / file_len as f32).clamp(0.0, 1.0)
     };
 
-    let mass_inner_payload = MassPacket::build(file_data, data_type)?;
-    let mass_inner_payload_with_crc32 = mass_inner_payload.encode_with_crc32_from(sent_length);
+    let framed_len = file_len - sent_length + 26;
+    let mut frame = file_data.framed(data_type, sent_length)?;
 
     // MiWearPacket Body 结构：Channel(1) | Op(1) | blocks_num(2) | resume_block(2) | MassFragment
     // 所以真正能放分片的空间要减去上面 1+1+2+2 的头部
@@ -593,11 +613,8 @@ where
     }
 
     // 算总片数：向上取整
-    let total_parts =
-        (mass_inner_payload_with_crc32.len() as f32 / mass_fragment_max_len as f32).ceil() as u16;
-    if total_parts == 0 && !mass_inner_payload_with_crc32.is_empty() {
-        bail_site!("Calculated total_parts is 0 for non-empty payload.");
-    }
+    let total_parts = u16::try_from(framed_len.div_ceil(mass_fragment_max_len))
+        .context("MASS fragment count exceeds protocol limit")?;
 
     // 从 SAR 拿窗口大小 & 发送超时，便于自适应批量/等待策略
     let sar_hints = crate::ecs::with_rt_mut({
@@ -648,7 +665,7 @@ where
             "send_setup",
             None,
             None,
-            Some(mass_inner_payload_with_crc32.len() as u64),
+            Some(framed_len as u64),
             None,
             Some(true),
             Some(format!(
@@ -668,21 +685,18 @@ where
     for i in 0..total_parts {
         let current_part_num = i + 1;
         let start_index = i as usize * mass_fragment_max_len;
-        let end_index = std::cmp::min(
-            start_index + mass_fragment_max_len,
-            mass_inner_payload_with_crc32.len(),
-        );
-        let fragment = &mass_inner_payload_with_crc32[start_index..end_index];
+        let end_index = std::cmp::min(start_index + mass_fragment_max_len, framed_len);
+        let fragment_len = end_index - start_index;
 
         // MASS 片内的实际负载：总片数(2B) + 当前片号(2B) + 数据片
-        let mut actual_data_payload = Vec::with_capacity(4 + fragment.len());
+        let mut actual_data_payload = Vec::with_capacity(4 + fragment_len);
         actual_data_payload
             .write_u16::<LittleEndian>(total_parts)
             .unwrap();
         actual_data_payload
             .write_u16::<LittleEndian>(current_part_num)
             .unwrap();
-        actual_data_payload.extend_from_slice(fragment);
+        frame.append(&mut actual_data_payload, fragment_len)?;
 
         // 打成 L2 包（Mass 写操作）
         let actual_data_payload_len = actual_data_payload.len();

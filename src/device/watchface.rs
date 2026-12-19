@@ -7,12 +7,12 @@ use crate::{
         vivo::{
             components::{
                 file_v2_transfer::{
-                    FileV2SendParams, FileV2SendProgress, ProgressCb, compute_file_id_v2,
-                    send_file_v2,
+                    FileV2SendParams, FileV2SendProgress, ProgressCb, reader_file_id,
+                    send_file_reader,
                 },
                 watchface::WatchfaceSystem as VivoWatchfaceSystem,
             },
-            dial_manifest::parse_vivo_dial_manifest,
+            dial_manifest::read_vivo_dial_manifest,
         },
         xiaomi::components::{
             mass::{SendMassCallbackData, send_file_for_owner_with_known_slice_length},
@@ -79,15 +79,27 @@ pub async fn install_local_zip_vivo(
     dial_id_override: Option<i64>,
     progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> anyhow::Result<()> {
-    if zip_data.is_empty() {
-        bail_site!("vivo watchface install: zip_data is empty");
-    }
+    install_vivo_dial_reader(
+        addr,
+        std::io::Cursor::new(zip_data),
+        dial_id_override,
+        progress_cb,
+    )
+    .await
+}
+
+pub async fn install_vivo_dial_reader(
+    addr: String,
+    mut zip_data: impl std::io::Read + std::io::Seek + Send,
+    dial_id_override: Option<i64>,
+    progress_cb: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+) -> anyhow::Result<()> {
     let kind = device_kind(&addr).await?;
     if kind != DeviceKind::Vivo {
         bail_site!("install_local_zip_vivo can only be used with vivo devices");
     }
 
-    let manifest = parse_vivo_dial_manifest(&zip_data).map_err(|err| {
+    let manifest = read_vivo_dial_manifest(&mut zip_data).map_err(|err| {
         anyhow_site!(
             "vivo watchface install: failed to parse rpk manifest.json (need it to extract dialId): {err:#}"
         )
@@ -104,7 +116,7 @@ pub async fn install_local_zip_vivo(
         dial_id
     );
 
-    let file_id = compute_file_id_v2(&zip_data);
+    let file_id = reader_file_id(&mut zip_data)?;
     // jadx `DialFileUtils.a(dialInfo)` 把文件名拼成 `{dialId}_{version}.rpk`。
     // 我们没有云端 DialInfo.version，这里用 rpk manifest 的 versionCode 兜底。
     let dial_version_for_name = if manifest.version_code > 0 {
@@ -130,7 +142,7 @@ pub async fn install_local_zip_vivo(
         extra: None,
         setup_timeout_ms: 10_000,
     };
-    send_file_v2(addr.clone(), params, zip_data, bridge).await?;
+    send_file_reader(addr.clone(), params, zip_data, bridge).await?;
 
     // 关键：jadx `DialBleModule#lambda$installDialToWatch$0` 在 dialInfo.resId == null 时
     // 传 `""`，而不是 file_v2 的 CRC32 fileId。本地安装走这条路。

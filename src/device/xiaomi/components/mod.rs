@@ -3,6 +3,7 @@ pub mod bind;
 pub mod info;
 pub mod install;
 pub mod mass;
+pub mod mass_source;
 pub mod media;
 pub mod notification;
 #[cfg(not(target_arch = "wasm32"))]
