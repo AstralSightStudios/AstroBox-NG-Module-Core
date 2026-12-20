@@ -156,6 +156,23 @@ impl InstallSystem {
         )
     }
 
+    pub fn send_watchface_source(
+        &mut self,
+        source: MassSource,
+        header: Vec<u8>,
+        id: &str,
+        progress: Arc<dyn Fn(SendMassCallbackData) + Send + Sync>,
+    ) -> Result<InstallFuture> {
+        self.start_install(
+            MassDataType::Watchface,
+            header,
+            Some(source),
+            None,
+            progress,
+            Some(id),
+        )
+    }
+
     fn start_install(
         &mut self,
         r#type: MassDataType,
@@ -210,7 +227,7 @@ impl InstallSystem {
                     log::info!("[Install] watchface {id} package version_code={version_code:?}");
                     build_watchface_install_request(
                         &id,
-                        file_data.len(),
+                        source.as_ref().map_or(file_data.len(), |s| s.len),
                         version_code.unwrap_or(FALLBACK_WATCHFACE_VERSION_CODE),
                     )
                 }

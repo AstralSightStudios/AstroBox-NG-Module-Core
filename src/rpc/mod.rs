@@ -196,3 +196,27 @@ pub async fn install_quick_app_reader(
     .await?;
     task.await
 }
+
+/// A prepared watchface reader, including the final ID and version in its header.
+pub async fn install_face_reader(
+    addr: &str,
+    id: String,
+    mut reader: impl crate::device::xiaomi::components::mass_source::Reader + 'static,
+    progress: Progress,
+) -> anyhow::Result<()> {
+    use crate::device::xiaomi::components::{install::InstallSystem, mass_source::MassSource};
+    let mut header = vec![0; 168];
+    reader.rewind()?;
+    reader.read_exact(&mut header)?;
+    let source = MassSource::new(reader)?;
+    let task = with_component::<InstallSystem, _, _>(addr, "Install system", move |sys| {
+        sys.send_watchface_source(
+            source,
+            header,
+            &id,
+            Arc::new(move |pg| emit(&Some(progress.clone()), pg)),
+        )
+    })
+    .await?;
+    task.await
+}
