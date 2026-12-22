@@ -43,7 +43,13 @@ pub struct PathArg {
 
 /// 按内容识别文件类型（`FileType` 的数值）。
 pub async fn file_type(args: PathArg, _: Option<Progress>) -> anyhow::Result<Value> {
-    let data = read_file(&args.path).await.unwrap_or_default();
+    let data = match read_file(&args.path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log::warn!("file_type failed to read {}: {err:#}", args.path);
+            Vec::new()
+        }
+    };
     let file_type = crate::device::xiaomi::resutils::get_file_type(&data);
     Ok(serde_json::to_value(file_type)?)
 }
