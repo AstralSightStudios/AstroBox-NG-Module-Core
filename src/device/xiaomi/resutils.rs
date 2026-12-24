@@ -6,7 +6,8 @@ use crate::device::{
     xiaomi::{config::ResConfig, packet::mass::MassDataType},
 };
 
-const VALID_WATCHFACE_ID_LENGTHS: [usize; 2] = [9, 12];
+const MIN_PREFERRED_BIN_WATCHFACE_ID_LEN: usize = 3;
+const MAX_WATCHFACE_ID_LEN: usize = 24;
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 
 #[inline]
@@ -14,10 +15,17 @@ pub fn is_zip(data: &[u8]) -> bool {
     data.len() >= 4 && &data[..4] == ZIP_MAGIC
 }
 
+#[inline]
+fn is_watchface_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
 fn is_valid_watchface_id_str(s: &str) -> bool {
     let bytes = s.as_bytes();
-    VALID_WATCHFACE_ID_LENGTHS.contains(&bytes.len())
-        && bytes.iter().all(u8::is_ascii_alphanumeric)
+    !bytes.is_empty()
+        && bytes.len() <= MAX_WATCHFACE_ID_LEN
+        && bytes.iter().copied().all(is_watchface_id_byte)
+        && bytes.iter().any(u8::is_ascii_alphanumeric)
 }
 
 fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
@@ -85,23 +93,51 @@ fn get_bin_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
 }
 
 fn find_bin_watchface_id_range(field: &[u8]) -> Option<std::ops::Range<usize>> {
-    // Skip padding and locate the complete 9- or 12-byte alphanumeric ID.
+    // Scan maximal runs of valid watchface ID bytes ([A-Za-z0-9_-]) that contain
+    // at least one alphanumeric character.
+    // Prefer the longest run with length >= 3 (breaking ties in favor of the
+    // later run) so short header prefixes before NUL (e.g. `ab\0...` or upper
+    // bytes of `preview_addr`) are skipped instead of mistaken for the ID.
+    let mut best_preferred: Option<std::ops::Range<usize>> = None;
+    let mut best_short: Option<std::ops::Range<usize>> = None;
+
     let mut i = 0;
     while i < field.len() {
-        if !(field[i] as char).is_ascii_alphanumeric() {
+        if !is_watchface_id_byte(field[i]) {
             i += 1;
             continue;
         }
         let run_start = i;
-        while i < field.len() && (field[i] as char).is_ascii_alphanumeric() {
+        while i < field.len() && is_watchface_id_byte(field[i]) {
             i += 1;
         }
-        if VALID_WATCHFACE_ID_LENGTHS.contains(&(i - run_start)) {
-            return Some(run_start..i);
+        let run = run_start..i;
+        if !field[run.clone()].iter().any(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let len = run.len();
+        if len >= MIN_PREFERRED_BIN_WATCHFACE_ID_LEN {
+            if best_preferred
+                .as_ref()
+                .is_none_or(|best| len >= best.len())
+            {
+                best_preferred = Some(run);
+            }
+        } else {
+            let preceded_by_nul = run_start > 0 && field[run_start - 1] == 0;
+            let followed_by_nul_or_end = i == field.len() || field[i] == 0;
+            if (preceded_by_nul || run_start == 0)
+                && followed_by_nul_or_end
+                && best_short
+                    .as_ref()
+                    .is_none_or(|best| len >= best.len())
+            {
+                best_short = Some(run);
+            }
         }
     }
 
-    None
+    best_preferred.or(best_short)
 }
 
 fn get_mwz_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
@@ -237,7 +273,7 @@ fn set_bin_watchface_id(data: &mut [u8], config: &ResConfig, new_id: &str) -> Re
                 .iter()
                 .position(u8::is_ascii_digit)
                 .ok_or("No watchface ID found in watchface ID field")?;
-            while start > 0 && field[start - 1].is_ascii_alphanumeric() {
+            while start > 0 && is_watchface_id_byte(field[start - 1]) {
                 start -= 1;
             }
             start
@@ -670,6 +706,31 @@ mod tests {
         assert_eq!(
             get_watchface_id(&data, &config),
             Some("aB3dE6gH9jK2".to_string())
+        );
+    }
+
+    #[test]
+    fn get_and_set_watchface_id_supports_named_underscore_and_hyphen_ids() {
+        let config = ResConfig::default();
+        let mut data = vec![0; config.watchface_id_offset + config.watchface_id_field_len + 4];
+        let start = config.watchface_id_offset + 6;
+        data[start..start + 15].copy_from_slice(b"canopus_manager");
+
+        assert_eq!(
+            get_watchface_id(&data, &config).as_deref(),
+            Some("canopus_manager")
+        );
+
+        set_watchface_id(&mut data, &config, "canopus-v2").unwrap();
+        assert_eq!(
+            get_watchface_id(&data, &config).as_deref(),
+            Some("canopus-v2")
+        );
+
+        set_watchface_id(&mut data, &config, "canopus_manager").unwrap();
+        assert_eq!(
+            get_watchface_id(&data, &config).as_deref(),
+            Some("canopus_manager")
         );
     }
 
