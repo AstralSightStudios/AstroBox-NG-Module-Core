@@ -43,7 +43,7 @@ use super::{
     InstalledResourcePack, ResourcePackComponent, ResourcePackProgress, ResumeToken,
     proto::{
         CORONA_MODULE_ID, ControlResponse, CoronaCode, CoronaOp, CoronaPhase, DEFAULT_MAX_RPC,
-        HelloCaps, LIST_END_INDEX, MAX_PAYLOAD_BYTES, MAX_SUPPORTED_RPC,
+        HelloCaps, LIST_END_INDEX, MAX_L2_PAYLOAD_BYTES, MAX_SUPPORTED_RPC,
         PROTOCOL_VERSION, ProgressState, decode_ack_frame, decode_control_response,
         decode_hello_response, decode_list_response, decode_open_response, encode_control_request,
         encode_data_frame, encode_hello_request, encode_list_request, encode_open_request,
@@ -500,7 +500,7 @@ pub async fn run_install_session<T: CoronaTransport>(
     }
 
     let mut file = File::open(archive_path).context("failed to open CRPack for streaming")?;
-    let mut read_buf = [0u8; MAX_PAYLOAD_BYTES];
+    let mut read_buf = [0u8; MAX_L2_PAYLOAD_BYTES];
     let mut recovery_round = 0usize;
     let mut cancel_hash_or_pack = false;
     let mut previous_token_for_cancel: Option<u32> = None;

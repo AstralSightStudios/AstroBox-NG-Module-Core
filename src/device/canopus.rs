@@ -38,6 +38,11 @@ pub const CANOPUS_TRANSPORT_V2_HEADER_SIZE: usize = 36;
 pub const CANOPUS_ABI_MAJOR: u16 = 2;
 pub const CANOPUS_ABI_MINOR: u16 = 0;
 pub const CANOPUS_PROTO_MAX_PAYLOAD: usize = 512;
+/// Maximum CPC2 request payload supported on L2 0x43 when negotiated via `QUERY_DEVICE +88`.
+pub const CANOPUS_L2_MAX_PAYLOAD: usize = 2048;
+/// CPC2 request flag: suppress the per-frame response on `CONNECT_SEND` (stream batching).
+/// Only sent when the device advertises support via `QUERY_DEVICE +88`.
+pub const CPC2_FLAG_NO_REPLY: u32 = 0x0000_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -186,6 +191,7 @@ impl std::error::Error for Cpc2CodecError {}
 pub struct Cpc2Request {
     pub command: CanopusCommand,
     pub request_id: u32,
+    pub flags: u32,
     pub payload: Vec<u8>,
 }
 
@@ -194,12 +200,18 @@ impl Cpc2Request {
         Self {
             command,
             request_id,
+            flags: 0,
             payload,
         }
     }
 
+    pub fn with_flags(mut self, flags: u32) -> Self {
+        self.flags = flags;
+        self
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, Cpc2CodecError> {
-        if self.payload.len() > CANOPUS_PROTO_MAX_PAYLOAD {
+        if self.payload.len() > CANOPUS_L2_MAX_PAYLOAD {
             return Err(Cpc2CodecError::PayloadTooLarge(self.payload.len()));
         }
         let total = CANOPUS_TRANSPORT_V2_HEADER_SIZE + self.payload.len();
@@ -212,7 +224,7 @@ impl Cpc2Request {
         buf[12..16].copy_from_slice(&(total as u32).to_le_bytes());
         buf[16..20].copy_from_slice(&(self.command as u32).to_le_bytes());
         buf[20..24].copy_from_slice(&self.request_id.to_le_bytes());
-        buf[24..28].copy_from_slice(&0u32.to_le_bytes()); // flags
+        buf[24..28].copy_from_slice(&self.flags.to_le_bytes()); // flags
         buf[28..32].copy_from_slice(&0u32.to_le_bytes()); // result = 0
         buf[32..36].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
         if !self.payload.is_empty() {
@@ -361,7 +373,7 @@ pub const MAX_NEGOTIATED_RPC_SLOTS: usize = 32;
 #[derive(Component)]
 pub struct CanopusSystem {
     owner_id: String,
-    next_request_id: AtomicU32,
+    next_request_id: Arc<AtomicU32>,
     pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Cpc2Response>>>>,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     /// Plugin CanopusConnect messages in flight ([`MAX_CONNECT_PLUGIN_SLOTS`]).
@@ -375,6 +387,10 @@ pub struct CanopusSystem {
     /// Requests the device holds, as the budgets above are sized: [`MAX_DEVICE_RPC_SLOTS`] until
     /// the device reports more (see [`Self::widen_rpc_window`]).
     rpc_slots: usize,
+    /// Maximum CPC2 request payload supported on L2 0x43 (default 512B, up to 2048B).
+    max_l2_payload: usize,
+    /// True once the device reports `QUERY_DEVICE +88`, co-introduced with `CPC2_FLAG_NO_REPLY`.
+    supports_no_reply: bool,
     /// The device has been asked for its request depth in this session.
     pub(crate) window_learned: bool,
     /// Reconnection may authenticate before the Supervisor starts. Keep failed listener replay
@@ -388,12 +404,25 @@ impl Default for CanopusSystem {
     }
 }
 
+fn alloc_id_from(
+    counter: &AtomicU32,
+    map: &HashMap<u32, oneshot::Sender<Cpc2Response>>,
+) -> u32 {
+    for _ in 0..=u16::MAX as usize {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && !map.contains_key(&id) {
+            return id;
+        }
+    }
+    panic!("Canopus pending request_id space exhausted");
+}
+
 impl CanopusSystem {
     pub fn new(owner_id: String) -> Self {
         crate::device::xiaomi::system::register_xiaomi_system_ext_on_l2packet::<Self>();
         Self {
             owner_id,
-            next_request_id: AtomicU32::new(1),
+            next_request_id: Arc::new(AtomicU32::new(1)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             connect_plugin_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECT_PLUGIN_SLOTS)),
@@ -401,9 +430,25 @@ impl CanopusSystem {
             connect_data_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECT_DATA_SLOTS)),
             connect_enqueue_lock: Arc::new(tokio::sync::Mutex::new(())),
             rpc_slots: MAX_DEVICE_RPC_SLOTS,
+            max_l2_payload: CANOPUS_PROTO_MAX_PAYLOAD,
+            supports_no_reply: false,
             window_learned: false,
             connect_resync_needed: true,
         }
+    }
+
+    pub fn set_l2_max_payload(&mut self, max_payload: usize) {
+        self.max_l2_payload =
+            max_payload.clamp(CANOPUS_PROTO_MAX_PAYLOAD, CANOPUS_L2_MAX_PAYLOAD);
+        self.supports_no_reply = true;
+    }
+
+    pub fn max_l2_payload(&self) -> usize {
+        self.max_l2_payload
+    }
+
+    pub fn supports_no_reply(&self) -> bool {
+        self.supports_no_reply
     }
 
     /// Sizes the budgets for a device that holds `slots` requests (capped at
@@ -446,13 +491,7 @@ impl CanopusSystem {
     }
 
     fn alloc_id_locked(&self, map: &HashMap<u32, oneshot::Sender<Cpc2Response>>) -> u32 {
-        for _ in 0..=u16::MAX as usize {
-            let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 && !map.contains_key(&id) {
-                return id;
-            }
-        }
-        panic!("Canopus pending request_id space exhausted");
+        alloc_id_from(&self.next_request_id, map)
     }
 
     pub fn register_waiter(&self, request_id: u32) -> Result<oneshot::Receiver<Cpc2Response>, String> {
@@ -491,6 +530,11 @@ impl CanopusSystem {
             data_sem: Arc::clone(&self.connect_data_sem),
             plugin_sem: Arc::clone(&self.connect_plugin_sem),
             enqueue_lock: Arc::clone(&self.connect_enqueue_lock),
+            next_request_id: Arc::clone(&self.next_request_id),
+            pending: Arc::clone(&self.pending),
+            rpc_slots: self.rpc_slots,
+            max_l2_payload: self.max_l2_payload,
+            supports_no_reply: self.supports_no_reply,
         }
     }
 }
@@ -502,6 +546,26 @@ pub(crate) struct ConcurrencyHandles {
     pub(crate) data_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) plugin_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) enqueue_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) next_request_id: Arc<AtomicU32>,
+    pub(crate) pending: Arc<Mutex<HashMap<u32, oneshot::Sender<Cpc2Response>>>>,
+    pub(crate) rpc_slots: usize,
+    pub(crate) max_l2_payload: usize,
+    pub(crate) supports_no_reply: bool,
+}
+
+impl ConcurrencyHandles {
+    pub(crate) fn allocate_id(&self) -> u32 {
+        let map = self.pending.lock().unwrap();
+        alloc_id_from(&self.next_request_id, &map)
+    }
+
+    pub(crate) fn allocate_waiter(&self) -> (u32, oneshot::Receiver<Cpc2Response>, PendingRequest) {
+        let mut map = self.pending.lock().unwrap();
+        let id = alloc_id_from(&self.next_request_id, &map);
+        let (tx, rx) = oneshot::channel();
+        map.insert(id, tx);
+        (id, rx, PendingRequest::new(id, Arc::clone(&self.pending)))
+    }
 }
 
 pub(crate) struct PendingRequest {
@@ -769,6 +833,10 @@ pub struct CanopusDeviceInfo {
     /// [`CanopusSystem::widen_rpc_window_if_idle`]). Filled by [`get_device_info`], not the wire.
     #[serde(default)]
     pub host_window: Option<u32>,
+    /// Maximum CPC2 request payload supported on L2 0x43 (`QUERY_DEVICE +88`).
+    /// Absent on older supervisors, which accept at most [`CANOPUS_PROTO_MAX_PAYLOAD`] (512B).
+    #[serde(default)]
+    pub max_l2_payload: Option<u32>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -814,6 +882,10 @@ pub fn parse_device_info(payload: &[u8]) -> Result<CanopusDeviceInfo, String> {
         .get(84..88)
         .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
         .filter(|slots| *slots != 0);
+    let max_l2_payload = payload
+        .get(88..92)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .filter(|bytes| *bytes != 0);
 
     Ok(CanopusDeviceInfo {
         framework_revision,
@@ -826,6 +898,7 @@ pub fn parse_device_info(payload: &[u8]) -> Result<CanopusDeviceInfo, String> {
         target_id,
         request_slots,
         host_window: None,
+        max_l2_payload,
     })
 }
 
@@ -866,6 +939,98 @@ pub fn parse_module_info(payload: &[u8]) -> Result<CanopusDeviceModule, String> 
     })
 }
 
+/// Caps a device-reported request ring depth against the active transport's SAR window.
+///
+/// On SPP (`tx_win = 32`), the full reported depth (up to [`MAX_NEGOTIATED_RPC_SLOTS`]) fits
+/// inside one SAR window. On BLE (especially older iPhones at 182B MTU where `sar.tx_win = 4`),
+/// widening CanopusConnect to 15 in-flight requests floods `sar.command_pool` with 11 frames that
+/// cannot even enter the wire while their RPC deadlines are already ticking. Keeping the Canopus
+/// RPC budget within `sar.tx_win` (with at least [`MAX_DEVICE_RPC_SLOTS`] = 4) aligns in-flight
+/// RPCs with the actual link window.
+pub(crate) fn cap_rpc_slots_for_transport(
+    reported_slots: usize,
+    connect_type: crate::device::xiaomi::r#type::ConnectType,
+    sar_tx_win: u8,
+) -> usize {
+    let capped = reported_slots.min(MAX_NEGOTIATED_RPC_SLOTS);
+    match connect_type {
+        crate::device::xiaomi::r#type::ConnectType::BLE => {
+            capped.min(usize::from(sar_tx_win).max(MAX_DEVICE_RPC_SLOTS))
+        }
+        crate::device::xiaomi::r#type::ConnectType::SPP => capped,
+    }
+}
+
+pub(crate) fn rpc_timeout_for_link(
+    connect_type: crate::device::xiaomi::r#type::ConnectType,
+    send_timeout_ms: u64,
+    floor: std::time::Duration,
+) -> std::time::Duration {
+    use crate::device::xiaomi::r#type::ConnectType;
+    use std::time::Duration;
+
+    const MAX_ADAPTIVE_RPC_TIMEOUT: Duration = Duration::from_secs(25);
+
+    let margin = match connect_type {
+        ConnectType::BLE => Duration::from_secs(6),
+        ConnectType::SPP => Duration::from_secs(5),
+    };
+    let adaptive = Duration::from_millis(send_timeout_ms)
+        .saturating_add(margin)
+        .min(MAX_ADAPTIVE_RPC_TIMEOUT);
+    floor.max(adaptive)
+}
+
+/// Computes a per-RPC timeout that leaves room for at least one full SAR retransmission cycle
+/// on the device's active link before the upper layer gives up.
+///
+/// On iOS BLE (`SarLinkParams::ble`), a single SAR retransmit takes 6s..15s depending on MTU;
+/// a hardcoded 5s RPC timeout aborts long transfers on the very first dropped BLE packet before
+/// SAR can recover it. When no `XiaomiDevice` exists (e.g. unit tests), returns `floor` as-is.
+pub async fn rpc_timeout_for_device(
+    addr: &str,
+    floor: std::time::Duration,
+) -> std::time::Duration {
+    use crate::device::xiaomi::XiaomiDevice;
+
+    let addr_owned = addr.to_string();
+    let link = crate::ecs::with_rt_mut(move |rt| {
+        rt.component_ref::<XiaomiDevice>(&addr_owned).map(|dev| {
+            let send_timeout_ms = dev.sar.lock().send_timeout_ms();
+            (dev.connect_type, send_timeout_ms)
+        })
+    })
+    .await;
+
+    let Some((connect_type, send_timeout_ms)) = link else {
+        return floor;
+    };
+    rpc_timeout_for_link(connect_type, send_timeout_ms, floor)
+}
+
+pub(crate) fn apply_reported_request_slots(
+    world: &mut bevy_ecs::world::World,
+    entity: bevy_ecs::entity::Entity,
+    slots: u32,
+    only_if_idle: bool,
+) -> Option<usize> {
+    use crate::device::xiaomi::XiaomiDevice;
+    let effective = world
+        .get::<XiaomiDevice>(entity)
+        .map(|dev| {
+            let tx_win = dev.sar.lock().tx_window_size();
+            cap_rpc_slots_for_transport(slots as usize, dev.connect_type, tx_win)
+        })
+        .unwrap_or(slots as usize);
+    world.get_mut::<CanopusSystem>(entity).map(|mut sys| {
+        if only_if_idle {
+            sys.widen_rpc_window_if_idle(effective)
+        } else {
+            sys.widen_rpc_window(effective)
+        }
+    })
+}
+
 pub async fn get_device_info(addr: &str) -> Result<CanopusDeviceInfo, String> {
     let resp = query_device(addr).await?;
     if resp.result != CanopusResult::Completed {
@@ -875,16 +1040,25 @@ pub async fn get_device_info(addr: &str) -> Result<CanopusDeviceInfo, String> {
     // Any caller learns the ring, not only CanopusConnect: a frontend staging upload keeps up to
     // `host_window` chunks in flight, and a wider budget is only useful if it is in place.
     let slots = info.request_slots;
-    info.host_window = crate::ecs::access::with_device_component_mut::<CanopusSystem, _, _>(
-        addr.to_string(),
-        move |sys| {
+    let max_l2_payload = info.max_l2_payload;
+    let addr_owned = addr.to_string();
+    info.host_window = crate::ecs::with_rt_mut(move |rt| {
+        rt.with_device_mut(&addr_owned, |world, entity| {
             if let Some(slots) = slots {
-                sys.widen_rpc_window_if_idle(slots as usize);
+                apply_reported_request_slots(world, entity, slots, true);
             }
-            sys.rpc_slots as u32
-        },
-    )
-    .ok();
+            if let Some(max_payload) = max_l2_payload {
+                if let Some(mut sys) = world.get_mut::<CanopusSystem>(entity) {
+                    sys.set_l2_max_payload(max_payload as usize);
+                }
+            }
+            world
+                .get::<CanopusSystem>(entity)
+                .map(|sys| sys.rpc_slots as u32)
+        })
+        .flatten()
+    })
+    .await;
     Ok(info)
 }
 
@@ -991,9 +1165,14 @@ pub async fn install_native_package(
     let target_id = info
         .target_id
         .ok_or("Canopus native install unsupported: supervisor has no exact target_id")?;
+    let max_payload = info
+        .max_l2_payload
+        .map(|v| (v as usize).clamp(CANOPUS_PROTO_MAX_PAYLOAD, CANOPUS_L2_MAX_PAYLOAD))
+        .unwrap_or(CANOPUS_PROTO_MAX_PAYLOAD);
     let package = package::prepare_install(data, &target_id)?;
     let staged = stage_package_with(
         &package,
+        max_payload,
         |command, payload| request(addr, command, payload, std::time::Duration::from_secs(10)),
         on_progress.as_ref(),
     )
@@ -1036,6 +1215,7 @@ pub async fn install_native_package(
 
 async fn stage_package_with<F, Fut>(
     package: &package::InstallPackage,
+    max_payload: usize,
     mut send: F,
     on_progress: &(dyn Fn(f32, CanopusInstallPhase) + Send + Sync),
 ) -> Result<(), String>
@@ -1043,16 +1223,15 @@ where
     F: FnMut(CanopusCommand, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<Cpc2Response, String>>,
 {
+    let chunk_size = max_payload
+        .clamp(CANOPUS_PROTO_MAX_PAYLOAD, CANOPUS_L2_MAX_PAYLOAD)
+        - 4;
     require_completed(&send(CanopusCommand::StageBegin, package.receipt.clone()).await?)?;
     let resource_total: usize = package.resources.iter().map(|r| r.data.len()).sum();
     let total = package.artifact.len() + resource_total;
     let mut transferred = 0usize;
-    for (index, chunk) in package
-        .artifact
-        .chunks(CANOPUS_PROTO_MAX_PAYLOAD - 4)
-        .enumerate()
-    {
-        let offset = index * (CANOPUS_PROTO_MAX_PAYLOAD - 4);
+    for (index, chunk) in package.artifact.chunks(chunk_size).enumerate() {
+        let offset = index * chunk_size;
         let mut payload = (offset as u32).to_le_bytes().to_vec();
         payload.extend_from_slice(chunk);
         require_completed(&send(CanopusCommand::StageWrite, payload).await?)?;
@@ -1070,12 +1249,8 @@ where
     for resource in &package.resources {
         let begin = resource_begin_payload(resource)?;
         require_completed(&send(CanopusCommand::StageResBegin, begin).await?)?;
-        for (index, chunk) in resource
-            .data
-            .chunks(CANOPUS_PROTO_MAX_PAYLOAD - 4)
-            .enumerate()
-        {
-            let offset = index * (CANOPUS_PROTO_MAX_PAYLOAD - 4);
+        for (index, chunk) in resource.data.chunks(chunk_size).enumerate() {
+            let offset = index * chunk_size;
             let mut payload = (offset as u32).to_le_bytes().to_vec();
             payload.extend_from_slice(chunk);
             require_completed(&send(CanopusCommand::StageResWrite, payload).await?)?;
@@ -1206,6 +1381,21 @@ mod tests {
     }
 
     #[test]
+    fn ble_transport_caps_rpc_window_to_sar_tx_win() {
+        use crate::device::xiaomi::r#type::ConnectType;
+        // Old iPhone BLE (MTU 182 -> sar tx_win 4): keep at 4 instead of flooding SAR with 16.
+        assert_eq!(cap_rpc_slots_for_transport(16, ConnectType::BLE, 4), 4);
+        // Mid BLE (MTU 244 -> sar tx_win 8): widen to 8.
+        assert_eq!(cap_rpc_slots_for_transport(16, ConnectType::BLE, 8), 8);
+        // High BLE (MTU 512 -> sar tx_win 16): widen to full 16.
+        assert_eq!(cap_rpc_slots_for_transport(16, ConnectType::BLE, 16), 16);
+        // Never below the 4-slot baseline even if tx_win were tiny.
+        assert_eq!(cap_rpc_slots_for_transport(16, ConnectType::BLE, 2), 4);
+        // SPP (tx_win 32): keep full device ring depth.
+        assert_eq!(cap_rpc_slots_for_transport(16, ConnectType::SPP, 32), 16);
+    }
+
+    #[test]
     fn widening_the_window_grows_every_budget_and_never_narrows_it() {
         let mut sys = CanopusSystem::new("cc:widen-test".to_string());
         assert_eq!(sys.rpc_sem.available_permits(), MAX_DEVICE_RPC_SLOTS);
@@ -1285,6 +1475,36 @@ mod tests {
         // Zero is "unknown", the same as absent.
         dev_payload[84..88].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_device_info(&dev_payload).unwrap().request_slots, None);
+        assert_eq!(parse_device_info(&dev_payload).unwrap().max_l2_payload, None);
+
+        // 92-byte record also carries +88 max_l2_payload (2048B).
+        dev_payload.resize(92, 0);
+        dev_payload[4..8].copy_from_slice(&92u32.to_le_bytes());
+        dev_payload[84..88].copy_from_slice(&16u32.to_le_bytes());
+        dev_payload[88..92].copy_from_slice(&2048u32.to_le_bytes());
+        let wide = parse_device_info(&dev_payload).unwrap();
+        assert_eq!(wide.request_slots, Some(16));
+        assert_eq!(wide.max_l2_payload, Some(2048));
+
+        // Cpc2Request encodes flags and accepts payloads up to CANOPUS_L2_MAX_PAYLOAD.
+        let large_req = Cpc2Request::new(
+            CanopusCommand::ConnectSend,
+            99,
+            vec![0x5a; CANOPUS_L2_MAX_PAYLOAD],
+        )
+        .with_flags(CPC2_FLAG_NO_REPLY);
+        let wire = large_req.encode().unwrap();
+        assert_eq!(wire.len(), CANOPUS_TRANSPORT_V2_HEADER_SIZE + CANOPUS_L2_MAX_PAYLOAD);
+        assert_eq!(&wire[24..28], &CPC2_FLAG_NO_REPLY.to_le_bytes());
+        assert!(
+            Cpc2Request::new(
+                CanopusCommand::ConnectSend,
+                100,
+                vec![0; CANOPUS_L2_MAX_PAYLOAD + 1],
+            )
+            .encode()
+            .is_err()
+        );
 
         // Construct mock CQM1 payload (64 bytes)
         let mut mod_payload = vec![0u8; 64];
@@ -1316,6 +1536,7 @@ mod tests {
         let calls = Mutex::new(Vec::new());
         stage_package_with(
             &package,
+            CANOPUS_PROTO_MAX_PAYLOAD,
             |command, payload| {
                 calls.lock().unwrap().push((command, payload));
                 std::future::ready(Ok(Cpc2Response {
@@ -1345,6 +1566,7 @@ mod tests {
         let mut attempts = 0;
         let result = stage_package_with(
             &package,
+            CANOPUS_PROTO_MAX_PAYLOAD,
             |command, _| {
                 attempts += 1;
                 std::future::ready(Ok(Cpc2Response {
@@ -1387,6 +1609,7 @@ mod tests {
         let calls = Mutex::new(Vec::new());
         stage_package_with(
             &package,
+            CANOPUS_PROTO_MAX_PAYLOAD,
             |command, payload| {
                 calls.lock().unwrap().push((command, payload));
                 std::future::ready(Ok(Cpc2Response {

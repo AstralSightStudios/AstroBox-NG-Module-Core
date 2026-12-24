@@ -119,20 +119,73 @@ const WRITE_LOG_CAP: usize = 1024;
 
 /// 有序发送队列：数据、重传、ACK/NAK、命令帧全部按入队顺序由同一个任务写出（对齐官方单一写队列）。
 /// 以前每次发送各 spawn 一个任务，多线程运行时下谁先抢到发送锁不确定，设备就会看到序号跳变而回 NAK。
+/// 控制帧（ACK/NAK/L1Start）走高优先级通道，避免在大批量数据写慢（例如老 iPhone BLE）时
+/// 把要回给设备的 L1 ACK 堵在数据帧后面导致双向拥塞。
 struct Outbound {
-    tx: mpsc::UnboundedSender<OutboundBatch>,
+    ctrl_tx: mpsc::UnboundedSender<OutboundBatch>,
+    data_tx: mpsc::UnboundedSender<OutboundBatch>,
 }
 
 impl Outbound {
     fn spawn(sender: SendFn, device_id: String, tk_handle: Handle, written: WriteLog) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundBatch>();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<OutboundBatch>();
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel::<OutboundBatch>();
         spawn_with_handle(
             async move {
-                while let Some(mut batch) = rx.recv().await {
-                    // 把已经排着的帧并成一次写出，少过几次发送锁
-                    while let Ok(more) = rx.try_recv() {
-                        batch.frames.extend(more.frames);
-                        batch.data.extend(more.data);
+                loop {
+                    let mut batch = tokio::select! {
+                        biased;
+                        ctrl = ctrl_rx.recv() => match ctrl {
+                            Some(mut b) => {
+                                while let Ok(more) = ctrl_rx.try_recv() {
+                                    b.frames.extend(more.frames);
+                                    b.data.extend(more.data);
+                                }
+                                // 控制帧排在最前面，随后合并已就绪的数据帧减少发送锁往返
+                                while let Ok(more) = data_rx.try_recv() {
+                                    b.frames.extend(more.frames);
+                                    b.data.extend(more.data);
+                                }
+                                b
+                            }
+                            None => match data_rx.recv().await {
+                                Some(b) => b,
+                                None => break,
+                            },
+                        },
+                        data = data_rx.recv() => match data {
+                            Some(mut b) => {
+                                // 若同一时刻已有控制帧到达，先把控制帧插到本批最前面一起写出
+                                let mut front = Vec::new();
+                                while let Ok(ctrl) = ctrl_rx.try_recv() {
+                                    front.extend(ctrl.frames);
+                                }
+                                if !front.is_empty() {
+                                    front.extend(b.frames);
+                                    b.frames = front;
+                                }
+                                while let Ok(more) = data_rx.try_recv() {
+                                    b.frames.extend(more.frames);
+                                    b.data.extend(more.data);
+                                }
+                                b
+                            }
+                            None => match ctrl_rx.recv().await {
+                                Some(b) => b,
+                                None => break,
+                            },
+                        },
+                    };
+                    // 再顺手带走刚进来的控制帧，减少一次发送锁往返
+                    if !batch.data.is_empty() {
+                        let mut front = Vec::new();
+                        while let Ok(ctrl) = ctrl_rx.try_recv() {
+                            front.extend(ctrl.frames);
+                        }
+                        if !front.is_empty() {
+                            front.extend(batch.frames);
+                            batch.frames = front;
+                        }
                     }
                     match (sender)(batch.frames).await {
                         Ok(()) => {
@@ -154,16 +207,21 @@ impl Outbound {
             },
             tk_handle,
         );
-        Self { tx }
+        Self { ctrl_tx, data_tx }
     }
 
     fn send(&self, frames: Vec<Vec<u8>>) {
-        self.send_tracked(frames, Vec::new());
+        if !frames.is_empty() {
+            let _ = self.ctrl_tx.send(OutboundBatch {
+                frames,
+                data: Vec::new(),
+            });
+        }
     }
 
     fn send_tracked(&self, frames: Vec<Vec<u8>>, data: Vec<(u32, u8)>) {
         if !frames.is_empty() {
-            let _ = self.tx.send(OutboundBatch { frames, data });
+            let _ = self.data_tx.send(OutboundBatch { frames, data });
         }
     }
 }
@@ -791,7 +849,10 @@ impl SarController {
 
                 let immediate = u32::from(self.rx_cum_ack_index)
                     >= (u32::from(self.raw_tx_window_size()) * 2 / 3)
-                    || matches!(channel, Some(L2Channel::Pb | L2Channel::Lyra));
+                    || matches!(
+                        channel,
+                        Some(L2Channel::Pb | L2Channel::Lyra | L2Channel::Canopus)
+                    );
                 if immediate {
                     self.stop_cum_ack_timer();
                     self.send_ack(l1.seq);
@@ -974,11 +1035,14 @@ impl SarController {
         let deadline = now + self.send_timeout;
         let mut frames = Vec::new();
 
-        // 先发命令（L1StartReq/Rsp），不受窗口限制
-        let mut cmd_count = 0u32;
+        // 先发命令（L1StartReq/Rsp），不受窗口限制，走控制高优先级通道
+        let mut cmd_frames = Vec::new();
         while let Some(cmd) = self.command_pool.pop_cmd() {
-            frames.push(L1Packet::new(L1DataType::Cmd, false, 0, cmd).to_bytes());
-            cmd_count += 1;
+            cmd_frames.push(L1Packet::new(L1DataType::Cmd, false, 0, cmd).to_bytes());
+        }
+        let cmd_count = cmd_frames.len() as u32;
+        if !cmd_frames.is_empty() {
+            self.outbound.send(cmd_frames);
         }
 
         // 要等 ACK 的数据帧：写完后据此刷新重传截止时间
@@ -1017,6 +1081,18 @@ impl SarController {
             data_count += 1;
         }
 
+        if cmd_count > 0 {
+            self.profiler.record(
+                "sar",
+                "cmd_batch_send",
+                None,
+                Some(cmd_count),
+                None,
+                None,
+                Some(true),
+                None,
+            );
+        }
         if frames.is_empty() {
             return;
         }
@@ -1031,18 +1107,6 @@ impl SarController {
                 None,
                 None,
                 None,
-                None,
-            );
-        }
-        if cmd_count > 0 {
-            self.profiler.record(
-                "sar",
-                "cmd_batch_send",
-                None,
-                Some(cmd_count),
-                None,
-                None,
-                Some(true),
                 None,
             );
         }
@@ -1534,5 +1598,82 @@ mod tests {
         sar.on_l1_packet(&start_rsp_with_win(32));
         assert_eq!(sar.tx_win, 32);
         assert_eq!(shared_link_reports(&mut events, "test_spp_start_rsp"), 0);
+    }
+
+    #[tokio::test]
+    async fn canopus_channel_data_is_acknowledged_immediately() {
+        let (mut sar, sent) = new_controller("test_canopus_imm_ack", SarLinkParams::ble(182));
+        sar.on_l1_packet(&start_rsp_with_win(16));
+        flushed(&sent).await;
+        sent.lock().unwrap().clear();
+
+        let data = L1Packet::new(
+            L1DataType::Data,
+            false,
+            0,
+            vec![L2Channel::Canopus as u8, 2, 0x32],
+        );
+        assert!(sar.on_l1_packet(&data));
+        let packets = flushed(&sent).await;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].pkt_type, L1DataType::Ack);
+        assert_eq!(packets[0].seq, 0);
+    }
+
+    #[tokio::test]
+    async fn control_ack_jumps_ahead_of_queued_data_batches() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let sender: SendFn = {
+            let gate = gate.clone();
+            let sent = sent.clone();
+            Arc::new(move |frames| {
+                let gate = gate.clone();
+                let sent = sent.clone();
+                Box::pin(async move {
+                    gate.acquire().await.unwrap().forget();
+                    sent.lock().unwrap().extend(frames);
+                    Ok(())
+                })
+            })
+        };
+        let mut sar = SarController::new(
+            tokio::runtime::Handle::current(),
+            sender,
+            "test_ctrl_prio".to_string(),
+            TransportProfilerHandle::new(),
+            SarConfig::default(),
+            SarLinkParams::ble(182),
+        );
+        // Release initial L1StartReq so the outbound loop is waiting on gate for data batch 0.
+        gate.add_permits(1);
+        flushed(&sent).await;
+        sar.on_l1_packet(&start_rsp_with_win(16));
+        sent.lock().unwrap().clear();
+
+        // First data frame enters sender and blocks on gate; second data frame stays queued in data_rx.
+        sar.enqueue(vec![L2Channel::Canopus as u8, 2, 1]);
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        sar.enqueue(vec![L2Channel::Canopus as u8, 2, 2]);
+        // Now an incoming Canopus frame queues an ACK on ctrl_tx while data seq=1 is waiting in data_rx.
+        assert!(sar.on_l1_packet(&L1Packet::new(
+            L1DataType::Data,
+            false,
+            0,
+            vec![L2Channel::Canopus as u8, 2, 0x42],
+        )));
+
+        gate.add_permits(3);
+        let packets = flushed(&sent).await;
+        // seq=0 was already in-flight; ACK must go out BEFORE queued data seq=1!
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[0].pkt_type, L1DataType::Data);
+        assert_eq!(packets[0].seq, 0);
+        assert_eq!(packets[1].pkt_type, L1DataType::Ack);
+        assert_eq!(packets[1].seq, 0);
+        assert_eq!(packets[2].pkt_type, L1DataType::Data);
+        assert_eq!(packets[2].seq, 1);
     }
 }

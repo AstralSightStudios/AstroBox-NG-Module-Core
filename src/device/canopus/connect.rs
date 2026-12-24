@@ -23,9 +23,10 @@ use once_cell::sync::OnceCell;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    CanopusCommand, CanopusResult, CanopusSystem, ConcurrencyHandles, Cpc2Event, Cpc2Request,
-    Cpc2Response, MAX_CONNECT_DATA_SLOTS, MAX_CONNECT_PLUGIN_SLOTS, PendingRequest,
-    is_valid_module_id, request,
+    CANOPUS_L2_MAX_PAYLOAD, CANOPUS_PROTO_MAX_PAYLOAD, CPC2_FLAG_NO_REPLY, CanopusCommand,
+    CanopusResult, CanopusSystem, ConcurrencyHandles, Cpc2Event, Cpc2Request, Cpc2Response,
+    MAX_CONNECT_PLUGIN_SLOTS, MAX_NEGOTIATED_RPC_SLOTS, apply_reported_request_slots,
+    is_valid_module_id, request, rpc_timeout_for_device, rpc_timeout_for_link,
 };
 
 pub const DATA_MAX: usize = 480;
@@ -66,12 +67,29 @@ fn module_bytes(module: &str) -> Result<&[u8], String> {
     Ok(module.as_bytes())
 }
 
+/// Maximum binary payload bytes that fit in one `CONNECT_SEND` frame given a device's
+/// negotiated `max_l2_payload` (`QUERY_DEVICE +88`). Legacy 512B Supervisors stay at `DATA_MAX`.
+pub(crate) fn binary_data_limit_for(module: &str, max_l2_payload: usize) -> usize {
+    if max_l2_payload <= CANOPUS_PROTO_MAX_PAYLOAD {
+        return DATA_MAX;
+    }
+    max_l2_payload
+        .min(CANOPUS_L2_MAX_PAYLOAD)
+        .saturating_sub(2 + module.len())
+        .max(DATA_MAX)
+}
+
 /// `kind-or-enable | id_len | id | data`, the layout shared by all three opcodes.
-fn frame(first: u8, module: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+fn frame_with_limit(
+    first: u8,
+    module: &str,
+    data: &[u8],
+    max_data: usize,
+) -> Result<Vec<u8>, String> {
     let id = module_bytes(module)?;
-    if data.len() > DATA_MAX {
+    if data.len() > max_data {
         return Err(format!(
-            "CanopusConnect message is {} bytes; at most {DATA_MAX} fit in one frame",
+            "CanopusConnect message is {} bytes; at most {max_data} fit in one frame",
             data.len()
         ));
     }
@@ -83,12 +101,41 @@ fn frame(first: u8, module: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+pub fn encode_send_max(
+    module: &str,
+    payload: &ConnectPayload,
+    max_l2_payload: usize,
+) -> Result<Vec<u8>, String> {
+    let limit = match payload {
+        ConnectPayload::Text(_) => DATA_MAX,
+        ConnectPayload::Binary(_) => binary_data_limit_for(module, max_l2_payload),
+    };
+    frame_with_limit(payload.kind(), module, payload.bytes(), limit)
+}
+
 pub fn encode_send(module: &str, payload: &ConnectPayload) -> Result<Vec<u8>, String> {
-    frame(payload.kind(), module, payload.bytes())
+    encode_send_max(module, payload, CANOPUS_PROTO_MAX_PAYLOAD)
 }
 
 pub fn encode_listen(module: &str, enable: bool) -> Result<Vec<u8>, String> {
-    frame(enable as u8, module, &[])
+    frame_with_limit(enable as u8, module, &[], DATA_MAX)
+}
+
+/// Returns the maximum binary payload size (bytes) accepted in a single `CONNECT_SEND` frame
+/// for `module` on `addr`. Triggers one-time capability discovery if not yet learned.
+pub async fn max_binary_data_len(addr: &str, module: &str) -> usize {
+    if module_bytes(module).is_err() {
+        return DATA_MAX;
+    }
+    learn_window(addr).await;
+    let addr_owned = addr.to_string();
+    let max_l2 = crate::ecs::with_rt_mut(move |rt| {
+        rt.component_ref::<CanopusSystem>(&addr_owned)
+            .map(|sys| sys.max_l2_payload())
+            .unwrap_or(CANOPUS_PROTO_MAX_PAYLOAD)
+    })
+    .await;
+    binary_data_limit_for(module, max_l2)
 }
 
 /// A message the device pushed for a module.
@@ -175,6 +222,232 @@ pub async fn send(addr: &str, module: &str, payload: ConnectPayload) -> Result<(
         .await
 }
 
+/// Picks the batching stride (frames per CPC2 reply checkpoint) for a device window of
+/// `window` plugin slots (`rpc_slots - 1`). Always satisfies `1 <= stride <= window`.
+fn batch_checkpoint_stride(window: usize) -> usize {
+    match window {
+        0 | 1 => 1,
+        2..=3 => window,
+        4..=7 => 3,
+        _ => 4,
+    }
+}
+
+/// Sends a sequence of payloads to `module` in strict order, amortizing ECS round-trips and
+/// (on Supervisors reporting `QUERY_DEVICE +88`) suppressing intermediate CPC2 replies with
+/// `CPC2_FLAG_NO_REPLY` while keeping exact FIFO backpressure within the device's RX ring.
+pub async fn send_batch(
+    addr: &str,
+    module: &str,
+    payloads: Vec<ConnectPayload>,
+) -> Result<(), String> {
+    module_bytes(module)?;
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    if count(addr, module) != 0 && resync_needed(addr) {
+        let _guard = subscription_lock().lock().await;
+        if resync_needed(addr) {
+            resync_locked(addr).await?;
+        }
+    }
+    learn_window(addr).await;
+    send_batch_with_backend(addr, module, payloads, TIMEOUT, None).await
+}
+
+async fn resolve_cipher(
+    addr: &str,
+) -> Result<crate::device::xiaomi::packet::cipher::SharedL2Cipher, String> {
+    use crate::device::xiaomi::{XiaomiDevice, packet::cipher};
+
+    if let Some(existing) = cipher::get_l2_cipher(addr) {
+        return Ok(existing);
+    }
+    let addr_for_ver = addr.to_string();
+    let sar_version = crate::ecs::with_rt_mut(move |rt| {
+        rt.component_ref::<XiaomiDevice>(&addr_for_ver)
+            .map(|dev| dev.sar_version)
+            .ok_or_else(|| "device_not_connected: XiaomiDevice not found".to_string())
+    })
+    .await?;
+    cipher::ensure_l2_cipher(addr, sar_version)
+        .await
+        .ok_or_else(|| "Canopus RPC requires an authenticated encrypted L2 session".to_string())
+}
+
+async fn enqueue_requests_fast(
+    addr: &str,
+    reqs: Vec<Cpc2Request>,
+    backend: Option<&Arc<dyn ConnectEnqueueBackend>>,
+) -> Result<(), String> {
+    if let Some(b) = backend {
+        for req in reqs {
+            b.enqueue_connect_send(req).await?;
+        }
+        return Ok(());
+    }
+    use crate::device::xiaomi::XiaomiDevice;
+
+    let cipher = resolve_cipher(addr).await?;
+    let mut wire_packets = Vec::with_capacity(reqs.len());
+    for req in reqs {
+        let l2_pkt = req
+            .to_l2_packet(Some(cipher.as_ref()))
+            .map_err(|e| format!("L2 packet build failed: {e:?}"))?;
+        wire_packets.push(l2_pkt.to_bytes());
+    }
+    let addr_for_enq = addr.to_string();
+    crate::ecs::with_rt_mut(move |rt| {
+        let dev = rt
+            .component_mut::<XiaomiDevice>(&addr_for_enq)
+            .ok_or_else(|| "device_not_connected: XiaomiDevice not found".to_string())?;
+        let mut sar = dev.sar.lock();
+        for pkt in wire_packets {
+            sar.enqueue(pkt);
+        }
+        Ok::<_, String>(())
+    })
+    .await
+}
+
+async fn send_batch_with_backend(
+    addr: &str,
+    module: &str,
+    payloads: Vec<ConnectPayload>,
+    timeout_floor: Duration,
+    backend: Option<Arc<dyn ConnectEnqueueBackend>>,
+) -> Result<(), String> {
+    use crate::device::xiaomi::XiaomiDevice;
+    use tokio::task::JoinSet;
+
+    let addr_for_handles = addr.to_string();
+    let (handles, timeout) = crate::ecs::with_rt_mut(move |rt| {
+        let handles = rt
+            .component_ref::<CanopusSystem>(&addr_for_handles)
+            .map(|sys| sys.concurrency_handles())
+            .ok_or_else(|| "device_not_connected: Canopus component not found".to_string())?;
+        let timeout = rt
+            .component_ref::<XiaomiDevice>(&addr_for_handles)
+            .map(|dev| {
+                let send_timeout_ms = dev.sar.lock().send_timeout_ms();
+                rpc_timeout_for_link(dev.connect_type, send_timeout_ms, timeout_floor)
+            })
+            .unwrap_or(timeout_floor);
+        Ok::<_, String>((handles, timeout))
+    })
+    .await?;
+
+    // Validate & encode all frames upfront before taking permits or touching the wire.
+    let mut encoded = Vec::with_capacity(payloads.len());
+    for payload in &payloads {
+        encoded.push(encode_send_max(module, payload, handles.max_l2_payload)?);
+    }
+
+    let window = handles.rpc_slots.saturating_sub(1).max(1);
+    let stride = if handles.supports_no_reply && encoded.len() > 1 {
+        batch_checkpoint_stride(window)
+    } else {
+        1
+    };
+
+    let mut inflight: JoinSet<Result<(), String>> = JoinSet::new();
+    let mut iter = encoded.into_iter();
+    let mut group: Vec<Vec<u8>> = Vec::with_capacity(stride);
+
+    loop {
+        group.clear();
+        for _ in 0..stride {
+            match iter.next() {
+                Some(body) => group.push(body),
+                None => break,
+            }
+        }
+        if group.is_empty() {
+            break;
+        }
+
+        // Reap any completed checkpoints without blocking so errors surface immediately.
+        while let Some(res) = inflight.try_join_next() {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(join_err) => return Err(format!("Connect task panicked: {join_err}")),
+            }
+        }
+
+        let k = group.len() as u32;
+        let acquire_deadline = tokio::time::Instant::now() + timeout;
+
+        // Hold `k` permits on plugin_sem + rpc_sem until the trailing checkpoint frame's
+        // CPC2 reply arrives. Because L2 + SAR + device RX ring are strictly FIFO, the reply
+        // guarantees all `k` frames were drained from the device ring before permits return.
+        let plugin_permits = tokio::time::timeout_at(
+            acquire_deadline,
+            Arc::clone(&handles.plugin_sem).acquire_many_owned(k),
+        )
+        .await
+        .map_err(|_| "Canopus request timed out".to_string())?
+        .map_err(|_| "device_not_connected: Canopus session closed".to_string())?;
+
+        let rpc_permits = tokio::time::timeout_at(
+            acquire_deadline,
+            Arc::clone(&handles.rpc_sem).acquire_many_owned(k),
+        )
+        .await
+        .map_err(|_| "Canopus request timed out".to_string())?
+        .map_err(|_| "device_not_connected: Canopus session closed".to_string())?;
+
+        let _enqueue_guard = handles.enqueue_lock.lock().await;
+        let last_idx = group.len() - 1;
+        let mut reqs = Vec::with_capacity(group.len());
+        let mut checkpoint_waiter = None;
+
+        for (idx, body) in group.drain(..).enumerate() {
+            if idx < last_idx {
+                let id = handles.allocate_id();
+                reqs.push(
+                    Cpc2Request::new(CanopusCommand::ConnectSend, id, body)
+                        .with_flags(CPC2_FLAG_NO_REPLY),
+                );
+            } else {
+                let (id, rx, pending_guard) = handles.allocate_waiter();
+                reqs.push(Cpc2Request::new(CanopusCommand::ConnectSend, id, body));
+                checkpoint_waiter = Some((rx, pending_guard));
+            }
+        }
+
+        enqueue_requests_fast(addr, reqs, backend.as_ref()).await?;
+        drop(_enqueue_guard);
+
+        let (rx, pending_guard) = checkpoint_waiter.expect("non-empty batch group");
+        let response_deadline = tokio::time::Instant::now() + timeout;
+        let module_owned = module.to_string();
+        inflight.spawn(async move {
+            let _plugin_permits = plugin_permits;
+            let _rpc_permits = rpc_permits;
+            let _pending_guard = pending_guard;
+
+            let response = tokio::time::timeout_at(response_deadline, rx)
+                .await
+                .map_err(|_| "Canopus request timed out".to_string())?
+                .map_err(|_| "device_not_connected: Response channel closed".to_string())?;
+            if response.opcode != CanopusCommand::ConnectSend as u32 {
+                return Err("Canopus response opcode does not match the request".into());
+            }
+            interpret(&module_owned, &response)
+        });
+    }
+
+    while let Some(res) = inflight.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(join_err) => return Err(format!("Connect task panicked: {join_err}")),
+        }
+    }
+    Ok(())
+}
+
 /// Which budget a send draws on, besides the device's 4 RPC slots.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
@@ -195,49 +468,10 @@ pub trait ConnectEnqueueBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
-struct DeviceSarBackend {
-    addr: String,
-}
-
-impl ConnectEnqueueBackend for DeviceSarBackend {
-    fn enqueue_connect_send<'a>(
-        &'a self,
-        req: Cpc2Request,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async move {
-            use crate::device::xiaomi::XiaomiDevice;
-
-            let addr_for_ver = self.addr.clone();
-            let sar_version = crate::ecs::with_rt_mut(move |rt| {
-                rt.component_ref::<XiaomiDevice>(&addr_for_ver)
-                    .map(|dev| dev.sar_version)
-                    .ok_or_else(|| "device_not_connected: XiaomiDevice not found".to_string())
-            })
-            .await?;
-            let cipher =
-                crate::device::xiaomi::packet::cipher::ensure_l2_cipher(&self.addr, sar_version)
-                    .await
-                    .ok_or("Canopus RPC requires an authenticated encrypted L2 session")?;
-            let l2_pkt = req
-                .to_l2_packet(Some(cipher.as_ref()))
-                .map_err(|e| format!("L2 packet build failed: {e:?}"))?;
-            let addr_for_enq = self.addr.clone();
-            crate::ecs::with_rt_mut(move |rt| {
-                let dev = rt
-                    .component_mut::<XiaomiDevice>(&addr_for_enq)
-                    .ok_or_else(|| "device_not_connected: XiaomiDevice not found".to_string())?;
-                dev.sar.lock().enqueue(l2_pkt.to_bytes());
-                Ok::<_, String>(())
-            })
-            .await
-        })
-    }
-}
-
 /// Bounded concurrent CanopusConnect sender for session-level protocols (such as Corona).
 ///
-/// Separate from [`send`] so plugin calls keep their conservative serial contract while
-/// built-in windowed sessions can keep up to `max_rpc` (capped at [`MAX_CONNECT_DATA_SLOTS`], i.e. 3)
+/// Separate from [`send`] so built-in windowed sessions can keep up to `max_rpc` (capped at
+/// `MAX_NEGOTIATED_RPC_SLOTS - 1` and further bounded by the device's negotiated `data_sem`)
 /// DATA requests in flight simultaneously, leaving at least 1 device RPC slot for control/Manager commands.
 #[derive(Clone)]
 pub struct ConnectWindowSender {
@@ -252,7 +486,7 @@ impl ConnectWindowSender {
     pub fn new(addr: impl Into<String>, module: impl Into<String>, max_rpc: usize) -> Result<Self, String> {
         let module = module.into();
         module_bytes(&module)?;
-        let capped = max_rpc.clamp(1, MAX_CONNECT_DATA_SLOTS);
+        let capped = max_rpc.clamp(1, MAX_NEGOTIATED_RPC_SLOTS - 1);
         Ok(Self {
             addr: addr.into(),
             module,
@@ -369,43 +603,60 @@ impl ConnectWindowSender {
         timeout: Duration,
         lane: Lane,
     ) -> Result<InflightConnectFuture, String> {
-        let body = encode_send(&self.module, &payload)?;
-        let deadline = tokio::time::Instant::now() + timeout;
+        use crate::device::xiaomi::XiaomiDevice;
+
+        let addr_for_handles = self.addr.clone();
+        let (handles, effective_timeout) = crate::ecs::with_rt_mut(move |rt| {
+            let handles = rt
+                .component_ref::<CanopusSystem>(&addr_for_handles)
+                .map(|sys| sys.concurrency_handles())
+                .ok_or_else(|| "device_not_connected: Canopus component not found".to_string())?;
+            let effective_timeout = rt
+                .component_ref::<XiaomiDevice>(&addr_for_handles)
+                .map(|dev| {
+                    let send_timeout_ms = dev.sar.lock().send_timeout_ms();
+                    rpc_timeout_for_link(dev.connect_type, send_timeout_ms, timeout)
+                })
+                .unwrap_or(timeout);
+            Ok::<_, String>((handles, effective_timeout))
+        })
+        .await?;
+
+        let body = encode_send_max(&self.module, &payload, handles.max_l2_payload)?;
+        let acquire_deadline = tokio::time::Instant::now() + effective_timeout;
 
         let session_permit: Option<OwnedSemaphorePermit> = if lane == Lane::Data {
             Some(
-                tokio::time::timeout_at(deadline, Arc::clone(&self.session_sem).acquire_owned())
-                    .await
-                    .map_err(|_| "Canopus request timed out".to_string())?
-                    .map_err(|_| "device_not_connected: Connect session closed".to_string())?,
+                tokio::time::timeout_at(
+                    acquire_deadline,
+                    Arc::clone(&self.session_sem).acquire_owned(),
+                )
+                .await
+                .map_err(|_| "Canopus request timed out".to_string())?
+                .map_err(|_| "device_not_connected: Connect session closed".to_string())?,
             )
         } else {
             None
         };
 
-        let addr_for_handles = self.addr.clone();
         let ConcurrencyHandles {
             rpc_sem,
             data_sem,
             plugin_sem,
             enqueue_lock,
-        } = crate::ecs::with_rt_mut(move |rt| {
-            rt.component_ref::<CanopusSystem>(&addr_for_handles)
-                .map(|sys| sys.concurrency_handles())
-                .ok_or_else(|| "device_not_connected: Canopus component not found".to_string())
-        })
-        .await?;
+            ..
+        } = &handles;
 
         // The lane's own window comes before the device RPC slot, so a lane that is waiting for
         // its window never holds a slot another lane could use.
         let window = match lane {
             Lane::Control => None,
-            Lane::Data => Some(data_sem),
-            Lane::Plugin => Some(plugin_sem),
+            Lane::Data => Some(Arc::clone(data_sem)),
+            Lane::Plugin => Some(Arc::clone(plugin_sem)),
         };
         let data_permit: Option<OwnedSemaphorePermit> = match window {
             Some(window) => Some(
-                tokio::time::timeout_at(deadline, window.acquire_owned())
+                tokio::time::timeout_at(acquire_deadline, window.acquire_owned())
                     .await
                     .map_err(|_| "Canopus request timed out".to_string())?
                     .map_err(|_| "device_not_connected: Canopus session closed".to_string())?,
@@ -413,34 +664,25 @@ impl ConnectWindowSender {
             None => None,
         };
 
-        let rpc_permit = tokio::time::timeout_at(deadline, rpc_sem.acquire_owned())
+        let rpc_permit = tokio::time::timeout_at(acquire_deadline, Arc::clone(rpc_sem).acquire_owned())
             .await
             .map_err(|_| "Canopus request timed out".to_string())?
             .map_err(|_| "device_not_connected: Canopus session closed".to_string())?;
 
         // Serialize request_id allocation + waiter registration + transport enqueue so
         // packets are queued in the exact order callers invoke submit_ordered / send.
+        // Waiter registration happens via the cloned Arc handles without an extra ECS hop.
         let _enqueue_guard = enqueue_lock.lock().await;
-        let addr_for_waiter = self.addr.clone();
-        let (request_id, rx, pending_guard) = crate::ecs::with_rt_mut(move |rt| {
-            let sys = rt
-                .component_mut::<CanopusSystem>(&addr_for_waiter)
-                .ok_or_else(|| "device_not_connected: Canopus component not found".to_string())?;
-            let (id, rx) = sys.allocate_waiter();
-            Ok::<_, String>((id, rx, PendingRequest::new(id, Arc::clone(&sys.pending))))
-        })
-        .await?;
+        let (request_id, rx, pending_guard) = handles.allocate_waiter();
 
         let req = Cpc2Request::new(CanopusCommand::ConnectSend, request_id, body);
-        let backend: Arc<dyn ConnectEnqueueBackend> = match &self.backend {
-            Some(b) => Arc::clone(b),
-            None => Arc::new(DeviceSarBackend {
-                addr: self.addr.clone(),
-            }),
-        };
-        backend.enqueue_connect_send(req).await?;
+        enqueue_requests_fast(&self.addr, vec![req], self.backend.as_ref()).await?;
         drop(_enqueue_guard);
 
+        // Start the response wait clock after the frame is actually enqueued to the transport,
+        // matching `send_cpc2_request`: waiting behind earlier frames in the window must not eat
+        // into this frame's round-trip / SAR retransmission budget.
+        let response_deadline = tokio::time::Instant::now() + effective_timeout;
         let module = self.module.clone();
         Ok(Box::pin(async move {
             let _session_permit = session_permit;
@@ -448,7 +690,7 @@ impl ConnectWindowSender {
             let _rpc_permit = rpc_permit;
             let _pending_guard = pending_guard;
 
-            let response = tokio::time::timeout_at(deadline, rx)
+            let response = tokio::time::timeout_at(response_deadline, rx)
                 .await
                 .map_err(|_| "Canopus request timed out".to_string())?
                 .map_err(|_| "device_not_connected: Response channel closed".to_string())?;
@@ -461,11 +703,12 @@ impl ConnectWindowSender {
 }
 
 async fn request_listen(addr: &str, module: &str, enable: bool) -> Result<(), String> {
+    let timeout = rpc_timeout_for_device(addr, TIMEOUT).await;
     let response = request(
         addr,
         CanopusCommand::ConnectListen,
         encode_listen(module, enable)?,
-        TIMEOUT,
+        timeout,
     )
     .await?;
     interpret(module, &response)
@@ -544,11 +787,25 @@ pub(crate) async fn learn_window(addr: &str) {
             let Some(slots) = info.request_slots else {
                 return;
             };
-            let window = crate::ecs::access::with_device_component_mut::<CanopusSystem, _, _>(
-                addr.to_string(),
-                move |sys| sys.widen_rpc_window(slots as usize),
+            let max_l2_payload = info.max_l2_payload;
+            let addr_owned = addr.to_string();
+            let window = crate::ecs::with_rt_mut(move |rt| {
+                rt.with_device_mut(&addr_owned, |world, entity| {
+                    let window = apply_reported_request_slots(world, entity, slots, false);
+                    if let Some(max_payload) = max_l2_payload {
+                        if let Some(mut sys) = world.get_mut::<CanopusSystem>(entity) {
+                            sys.set_l2_max_payload(max_payload as usize);
+                        }
+                    }
+                    window
+                })
+                .flatten()
+            })
+            .await;
+            log::info!(
+                "[CanopusConnect] {addr} holds {slots} requests (max_l2_payload={:?}); window {window:?}",
+                info.max_l2_payload
             );
-            log::info!("[CanopusConnect] {addr} holds {slots} requests; window {window:?}");
         }
         Err(err) => {
             log::warn!("[CanopusConnect] request depth of {addr} unknown, keeping 4: {err}")
@@ -1072,6 +1329,236 @@ mod tests {
 
         crate::ecs::with_rt_mut(move |rt| {
             rt.remove_device(addr);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn response_timeout_starts_after_enqueue_not_queue_wait() {
+        use crate::device::xiaomi::packet::v2::layer2::{L2Channel, L2OpCode};
+        use crate::device::xiaomi::system::XiaomiSystemExt;
+
+        ensure_test_ecs();
+        let addr = "cc:post-enqueue-timeout-test";
+        crate::ecs::with_rt_mut(move |rt| {
+            rt.spawn_device(addr.into(), (CanopusSystem::new(addr.into()),));
+        })
+        .await;
+
+        let backend = RecordingBackend::new();
+        let sender = ConnectWindowSender::with_mock_backend(addr, "corona", 1, backend.clone()).unwrap();
+
+        // Fill the single session slot.
+        let first = sender
+            .submit_ordered(ConnectPayload::Binary(vec![1; 12]), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let first_id = backend.take()[0].request_id;
+
+        // Second request waits ~80ms for the permit (with a 120ms budget).
+        // Once enqueued, it must still get a full 120ms response window instead of only 40ms.
+        let sender2 = sender.clone();
+        let second_task = tokio::spawn(async move {
+            sender2
+                .submit_ordered(ConnectPayload::Binary(vec![2; 12]), Duration::from_millis(120))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        crate::ecs::with_rt_mut(move |rt| {
+            let mut sys = rt.component_mut::<CanopusSystem>(addr).unwrap();
+            sys.on_layer2_packet(
+                L2Channel::Canopus,
+                L2OpCode::WriteEnc,
+                &resp_wire(first_id, CanopusResult::Completed, &[0]),
+            );
+        })
+        .await;
+        first.await.unwrap();
+
+        let second_fut = second_task.await.unwrap().unwrap();
+        let second_id = backend.take()[0].request_id;
+
+        // Wait 70ms after enqueue (total elapsed ~150ms > 120ms from submit, but 70ms < 120ms after enqueue).
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        crate::ecs::with_rt_mut(move |rt| {
+            let mut sys = rt.component_mut::<CanopusSystem>(addr).unwrap();
+            sys.on_layer2_packet(
+                L2Channel::Canopus,
+                L2OpCode::WriteEnc,
+                &resp_wire(second_id, CanopusResult::Completed, &[0]),
+            );
+        })
+        .await;
+
+        assert!(second_fut.await.is_ok());
+
+        crate::ecs::with_rt_mut(move |rt| {
+            rt.remove_device(addr);
+        })
+        .await;
+    }
+
+    #[test]
+    fn large_binary_frames_follow_negotiated_l2_payload_while_text_stays_at_480() {
+        assert_eq!(binary_data_limit_for("echo", CANOPUS_PROTO_MAX_PAYLOAD), DATA_MAX);
+        assert_eq!(binary_data_limit_for("echo", CANOPUS_L2_MAX_PAYLOAD), 2048 - 6);
+        assert!(
+            encode_send_max(
+                "echo",
+                &ConnectPayload::Binary(vec![0xab; 2048 - 6]),
+                CANOPUS_L2_MAX_PAYLOAD
+            )
+            .is_ok()
+        );
+        assert!(
+            encode_send_max(
+                "echo",
+                &ConnectPayload::Binary(vec![0xab; 2048 - 5]),
+                CANOPUS_L2_MAX_PAYLOAD
+            )
+            .is_err()
+        );
+        // Text stays capped at DATA_MAX (480B) even on a 2048B L2 transport.
+        assert!(
+            encode_send_max(
+                "echo",
+                &ConnectPayload::Text("a".repeat(DATA_MAX + 1)),
+                CANOPUS_L2_MAX_PAYLOAD
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn send_batch_uses_no_reply_checkpoints_on_capable_devices_and_replies_all_on_legacy() {
+        use crate::device::xiaomi::packet::v2::layer2::{L2Channel, L2OpCode};
+        use crate::device::xiaomi::system::XiaomiSystemExt;
+
+        ensure_test_ecs();
+
+        // 1. Capable device (16 slots, 2048B L2, supports_no_reply = true)
+        let addr_new = "cc:batch-noreplay-test";
+        crate::ecs::with_rt_mut(move |rt| {
+            let mut sys = CanopusSystem::new(addr_new.into());
+            sys.widen_rpc_window(16);
+            sys.set_l2_max_payload(CANOPUS_L2_MAX_PAYLOAD);
+            rt.spawn_device(addr_new.into(), (sys,));
+        })
+        .await;
+
+        let backend = RecordingBackend::new();
+        let payloads: Vec<ConnectPayload> = (0u8..6)
+            .map(|i| ConnectPayload::Binary(vec![i; 1500]))
+            .collect();
+        let b_clone = backend.clone();
+        let task = tokio::spawn(async move {
+            send_batch_with_backend(
+                addr_new,
+                "echo",
+                payloads,
+                Duration::from_secs(2),
+                Some(b_clone),
+            )
+            .await
+        });
+
+        // Wait until all 6 frames are enqueued (group 1 = 4 frames, group 2 = 2 frames; both fit in window 15).
+        for _ in 0..50 {
+            if backend.enqueued.lock().unwrap().len() == 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let reqs = backend.take();
+        assert_eq!(reqs.len(), 6);
+        // Stride = 4: indices 0,1,2 NO_REPLY, index 3 replied; index 4 NO_REPLY, index 5 replied.
+        assert_eq!(
+            reqs.iter().map(|r| r.flags).collect::<Vec<_>>(),
+            vec![
+                CPC2_FLAG_NO_REPLY,
+                CPC2_FLAG_NO_REPLY,
+                CPC2_FLAG_NO_REPLY,
+                0,
+                CPC2_FLAG_NO_REPLY,
+                0
+            ]
+        );
+        // Only the 2 checkpoint frames should have pending waiters; reply to them.
+        let cp0 = reqs[3].request_id;
+        let cp1 = reqs[5].request_id;
+        crate::ecs::with_rt_mut(move |rt| {
+            let mut sys = rt.component_mut::<CanopusSystem>(addr_new).unwrap();
+            assert_eq!(sys.pending.lock().unwrap().len(), 2);
+            sys.on_layer2_packet(
+                L2Channel::Canopus,
+                L2OpCode::WriteEnc,
+                &resp_wire(cp0, CanopusResult::Completed, &[0]),
+            );
+            sys.on_layer2_packet(
+                L2Channel::Canopus,
+                L2OpCode::WriteEnc,
+                &resp_wire(cp1, CanopusResult::Completed, &[0]),
+            );
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        // Verify all permits were returned.
+        crate::ecs::with_rt_mut(move |rt| {
+            let sys = rt.component_ref::<CanopusSystem>(addr_new).unwrap();
+            assert_eq!(sys.rpc_sem.available_permits(), 16);
+            assert_eq!(sys.connect_plugin_sem.available_permits(), 15);
+            rt.remove_device(addr_new);
+        })
+        .await;
+
+        // 2. Legacy device (supports_no_reply = false): every frame has flags == 0.
+        let addr_old = "cc:batch-legacy-test";
+        crate::ecs::with_rt_mut(move |rt| {
+            rt.spawn_device(addr_old.into(), (CanopusSystem::new(addr_old.into()),));
+        })
+        .await;
+        let backend_old = RecordingBackend::new();
+        let payloads_old = vec![
+            ConnectPayload::Binary(vec![1; 10]),
+            ConnectPayload::Binary(vec![2; 10]),
+        ];
+        let b_old = backend_old.clone();
+        let task_old = tokio::spawn(async move {
+            send_batch_with_backend(
+                addr_old,
+                "echo",
+                payloads_old,
+                Duration::from_secs(2),
+                Some(b_old),
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if backend_old.enqueued.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let reqs_old = backend_old.take();
+        assert_eq!(reqs_old.len(), 2);
+        assert!(reqs_old.iter().all(|r| r.flags == 0));
+        let ids_old: Vec<u32> = reqs_old.iter().map(|r| r.request_id).collect();
+        crate::ecs::with_rt_mut(move |rt| {
+            let mut sys = rt.component_mut::<CanopusSystem>(addr_old).unwrap();
+            for id in ids_old {
+                sys.on_layer2_packet(
+                    L2Channel::Canopus,
+                    L2OpCode::WriteEnc,
+                    &resp_wire(id, CanopusResult::Completed, &[0]),
+                );
+            }
+        })
+        .await;
+        assert!(task_old.await.unwrap().is_ok());
+        crate::ecs::with_rt_mut(move |rt| {
+            rt.remove_device(addr_old);
         })
         .await;
     }

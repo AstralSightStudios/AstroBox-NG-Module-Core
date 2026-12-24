@@ -104,12 +104,39 @@ impl XiaomiDevice {
                     };
 
                     let mut chunks = Vec::new();
-                    for packet in data {
-                        if packet.len() <= chunk_size_max {
-                            chunks.push(packet);
-                        } else {
-                            chunks
-                                .extend(packet.chunks(chunk_size_max).map(|chunk| chunk.to_vec()));
+                    if connect_type == ConnectType::SPP && data.len() > 1 {
+                        // RFCOMM/SPP is a pure byte stream: coalesce multiple L1 frames in one
+                        // SAR batch into contiguous writes up to `chunk_size_max` to cut write syscalls.
+                        let mut current = Vec::new();
+                        for packet in data {
+                            if packet.len() > chunk_size_max {
+                                if !current.is_empty() {
+                                    chunks.push(std::mem::take(&mut current));
+                                }
+                                chunks.extend(
+                                    packet.chunks(chunk_size_max).map(|chunk| chunk.to_vec()),
+                                );
+                            } else {
+                                if !current.is_empty()
+                                    && current.len() + packet.len() > chunk_size_max
+                                {
+                                    chunks.push(std::mem::take(&mut current));
+                                }
+                                current.extend_from_slice(&packet);
+                            }
+                        }
+                        if !current.is_empty() {
+                            chunks.push(current);
+                        }
+                    } else {
+                        for packet in data {
+                            if packet.len() <= chunk_size_max {
+                                chunks.push(packet);
+                            } else {
+                                chunks.extend(
+                                    packet.chunks(chunk_size_max).map(|chunk| chunk.to_vec()),
+                                );
+                            }
                         }
                     }
                     let packet_count = chunks.len() as u32;

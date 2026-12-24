@@ -20,9 +20,13 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const FRAME_MAX_BYTES: usize = 480;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_PAYLOAD_BYTES: usize = FRAME_MAX_BYTES - HEADER_BYTES; // 468
+/// Upper bound when the Canopus L2 transport negotiates 2048B frames (`2048 - 2 - "corona".len()`).
+pub const MAX_L2_FRAME_BYTES: usize =
+    crate::device::canopus::CANOPUS_L2_MAX_PAYLOAD - 2 - CORONA_MODULE_ID.len();
+pub const MAX_L2_PAYLOAD_BYTES: usize = MAX_L2_FRAME_BYTES - HEADER_BYTES;
 pub const DEFAULT_CHUNK_BYTES: u16 = 468;
-pub const DEFAULT_MAX_RPC: u8 = 2;
-pub const MAX_SUPPORTED_RPC: u8 = 3;
+pub const DEFAULT_MAX_RPC: u8 = 15;
+pub const MAX_SUPPORTED_RPC: u8 = 15;
 pub const DEFAULT_WINDOW_FRAMES: u8 = 8;
 pub const DEFAULT_ACK_EVERY: u8 = 4;
 pub const DEFAULT_CHECKPOINT_BYTES: u32 = 65_536;
@@ -208,8 +212,8 @@ impl FrameHeader {
             bytes.len()
         );
         ensure!(
-            bytes.len() <= FRAME_MAX_BYTES,
-            "Corona frame exceeds {FRAME_MAX_BYTES} bytes: {}",
+            bytes.len() <= MAX_L2_FRAME_BYTES,
+            "Corona frame exceeds {MAX_L2_FRAME_BYTES} bytes: {}",
             bytes.len()
         );
         Ok(Self {
@@ -224,8 +228,8 @@ impl FrameHeader {
 
 pub fn encode_frame(header: FrameHeader, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     ensure!(
-        payload.len() <= MAX_PAYLOAD_BYTES,
-        "Corona frame payload exceeds {MAX_PAYLOAD_BYTES} bytes: {}",
+        payload.len() <= MAX_L2_PAYLOAD_BYTES,
+        "Corona frame payload exceeds {MAX_L2_PAYLOAD_BYTES} bytes: {}",
         payload.len()
     );
     let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
@@ -296,12 +300,12 @@ impl HelloCaps {
         );
         let chunk_bytes = u16::from_le_bytes([payload[2], payload[3]]);
         ensure!(
-            chunk_bytes > 0 && usize::from(chunk_bytes) <= MAX_PAYLOAD_BYTES,
+            chunk_bytes > 0 && usize::from(chunk_bytes) <= MAX_L2_PAYLOAD_BYTES,
             "invalid negotiated chunkBytes: {chunk_bytes}"
         );
         let max_rpc = payload[4];
         ensure!(
-            (1..=8).contains(&max_rpc),
+            (1..=32).contains(&max_rpc),
             "invalid negotiated maxRpc: {max_rpc}"
         );
         let window_frames = payload[5];
@@ -541,7 +545,9 @@ pub fn encode_data_frame(
 ) -> anyhow::Result<Vec<u8>> {
     ensure!(token != 0, "DATA frame requires non-zero token");
     ensure!(
-        !data.is_empty() && data.len() <= usize::from(chunk_bytes) && data.len() <= MAX_PAYLOAD_BYTES,
+        !data.is_empty()
+            && data.len() <= usize::from(chunk_bytes)
+            && data.len() <= MAX_L2_PAYLOAD_BYTES,
         "invalid DATA payload length: {} (chunkBytes={chunk_bytes})",
         data.len()
     );
