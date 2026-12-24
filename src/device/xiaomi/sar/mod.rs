@@ -116,11 +116,14 @@ type WriteLog = Arc<parking_lot::Mutex<Vec<WrittenFrame>>>;
 
 /// 写出记录最多攒这么多条（正常每 500ms 就被超时检查取走，这只是防止没人取时无限增长）。
 const WRITE_LOG_CAP: usize = 1024;
+/// 单次交给底层发送的数据帧字节上限：让高优先级 L1 ACK 能在每 4 KiB 写完后立刻插队，
+/// 同时把每次写完后的 `WrittenFrame` 时间戳保持在单次写入粒度，防止大批量写出饿死回包或误判超时。
+const OUTBOUND_DATA_SLICE_BYTES: usize = 4 * 1024;
 
 /// 有序发送队列：数据、重传、ACK/NAK、命令帧全部按入队顺序由同一个任务写出（对齐官方单一写队列）。
 /// 以前每次发送各 spawn 一个任务，多线程运行时下谁先抢到发送锁不确定，设备就会看到序号跳变而回 NAK。
-/// 控制帧（ACK/NAK/L1Start）走高优先级通道，避免在大批量数据写慢（例如老 iPhone BLE）时
-/// 把要回给设备的 L1 ACK 堵在数据帧后面导致双向拥塞。
+/// 控制帧（ACK/NAK/L1Start）走高优先级通道，并且独立于数据切片立刻写出，避免在大批量数据受
+/// RFCOMM/BLE 背压写慢时把要回给设备的 L1 ACK 堵在数据帧后面导致双向拥塞。
 struct Outbound {
     ctrl_tx: mpsc::UnboundedSender<OutboundBatch>,
     data_tx: mpsc::UnboundedSender<OutboundBatch>,
@@ -132,67 +135,111 @@ impl Outbound {
         let (data_tx, mut data_rx) = mpsc::unbounded_channel::<OutboundBatch>();
         spawn_with_handle(
             async move {
+                let mut pending_data: VecDeque<(Vec<u8>, Option<(u32, u8)>)> = VecDeque::new();
+                let push_data_batch = |queue: &mut VecDeque<(Vec<u8>, Option<(u32, u8)>)>,
+                                       batch: OutboundBatch| {
+                    let mut tracked = batch.data.into_iter();
+                    for frame in batch.frames {
+                        queue.push_back((frame, tracked.next()));
+                    }
+                };
+
                 loop {
-                    let mut batch = tokio::select! {
-                        biased;
-                        ctrl = ctrl_rx.recv() => match ctrl {
-                            Some(mut b) => {
-                                while let Ok(more) = ctrl_rx.try_recv() {
-                                    b.frames.extend(more.frames);
-                                    b.data.extend(more.data);
-                                }
-                                // 控制帧排在最前面，随后合并已就绪的数据帧减少发送锁往返
-                                while let Ok(more) = data_rx.try_recv() {
-                                    b.frames.extend(more.frames);
-                                    b.data.extend(more.data);
-                                }
-                                b
-                            }
-                            None => match data_rx.recv().await {
-                                Some(b) => b,
-                                None => break,
-                            },
-                        },
-                        data = data_rx.recv() => match data {
-                            Some(mut b) => {
-                                // 若同一时刻已有控制帧到达，先把控制帧插到本批最前面一起写出
-                                let mut front = Vec::new();
-                                while let Ok(ctrl) = ctrl_rx.try_recv() {
-                                    front.extend(ctrl.frames);
-                                }
-                                if !front.is_empty() {
-                                    front.extend(b.frames);
-                                    b.frames = front;
-                                }
-                                while let Ok(more) = data_rx.try_recv() {
-                                    b.frames.extend(more.frames);
-                                    b.data.extend(more.data);
-                                }
-                                b
-                            }
-                            None => match ctrl_rx.recv().await {
-                                Some(b) => b,
-                                None => break,
-                            },
-                        },
-                    };
-                    // 再顺手带走刚进来的控制帧，减少一次发送锁往返
-                    if !batch.data.is_empty() {
-                        let mut front = Vec::new();
-                        while let Ok(ctrl) = ctrl_rx.try_recv() {
-                            front.extend(ctrl.frames);
+                    // 1. 优先把所有待发控制帧（L1 ACK / NAK / L1Start）单独立即写出，绝不夹在大批数据里
+                    let mut ctrl_frames = Vec::new();
+                    while let Ok(more) = ctrl_rx.try_recv() {
+                        ctrl_frames.extend(more.frames);
+                    }
+                    if !ctrl_frames.is_empty() {
+                        if let Err(err) = (sender)(ctrl_frames).await {
+                            pending_data.clear();
+                            SarController::on_send_failure(&device_id, err).await;
                         }
-                        if !front.is_empty() {
-                            front.extend(batch.frames);
-                            batch.frames = front;
+                        continue;
+                    }
+
+                    // 2. 若本地切片队列为空，则阻塞等待下一批控制帧或数据帧（控制帧优先）
+                    if pending_data.is_empty() {
+                        tokio::select! {
+                            biased;
+                            ctrl = ctrl_rx.recv() => match ctrl {
+                                Some(mut b) => {
+                                    while let Ok(more) = ctrl_rx.try_recv() {
+                                        b.frames.extend(more.frames);
+                                    }
+                                    if let Err(err) = (sender)(b.frames).await {
+                                        pending_data.clear();
+                                        SarController::on_send_failure(&device_id, err).await;
+                                    }
+                                    continue;
+                                }
+                                None => match data_rx.recv().await {
+                                    Some(b) => push_data_batch(&mut pending_data, b),
+                                    None => break,
+                                },
+                            },
+                            data = data_rx.recv() => match data {
+                                Some(b) => {
+                                    push_data_batch(&mut pending_data, b);
+                                    // 若同一时刻控制帧也已到达，下一轮优先把控制帧发出去
+                                    if let Ok(mut ctrl) = ctrl_rx.try_recv() {
+                                        while let Ok(more) = ctrl_rx.try_recv() {
+                                            ctrl.frames.extend(more.frames);
+                                        }
+                                        if let Err(err) = (sender)(ctrl.frames).await {
+                                            pending_data.clear();
+                                            SarController::on_send_failure(&device_id, err).await;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                None => match ctrl_rx.recv().await {
+                                    Some(mut b) => {
+                                        while let Ok(more) = ctrl_rx.try_recv() {
+                                            b.frames.extend(more.frames);
+                                        }
+                                        if let Err(err) = (sender)(b.frames).await {
+                                            pending_data.clear();
+                                            SarController::on_send_failure(&device_id, err).await;
+                                        }
+                                        continue;
+                                    }
+                                    None => break,
+                                },
+                            },
                         }
                     }
-                    match (sender)(batch.frames).await {
+
+                    // 3. 把已就绪的数据批次收入本地队列，但每次只切出 <= OUTBOUND_DATA_SLICE_BYTES 写出
+                    while let Ok(more) = data_rx.try_recv() {
+                        push_data_batch(&mut pending_data, more);
+                    }
+                    let mut slice_frames = Vec::new();
+                    let mut slice_data = Vec::new();
+                    let mut slice_bytes = 0usize;
+                    while let Some((frame, meta)) = pending_data.front() {
+                        if !slice_frames.is_empty()
+                            && slice_bytes + frame.len() > OUTBOUND_DATA_SLICE_BYTES
+                        {
+                            break;
+                        }
+                        let _ = meta;
+                        let (frame, meta) = pending_data.pop_front().unwrap();
+                        slice_bytes += frame.len();
+                        slice_frames.push(frame);
+                        if let Some(m) = meta {
+                            slice_data.push(m);
+                        }
+                    }
+                    if slice_frames.is_empty() {
+                        continue;
+                    }
+                    match (sender)(slice_frames).await {
                         Ok(()) => {
-                            if !batch.data.is_empty() {
+                            if !slice_data.is_empty() {
                                 let at = Instant::now();
                                 let mut log = written.lock();
-                                log.extend(batch.data.into_iter().map(|(generation, seq)| {
+                                log.extend(slice_data.into_iter().map(|(generation, seq)| {
                                     WrittenFrame { generation, seq, at }
                                 }));
                                 if log.len() > WRITE_LOG_CAP {
@@ -201,7 +248,10 @@ impl Outbound {
                                 }
                             }
                         }
-                        Err(err) => SarController::on_send_failure(&device_id, err).await,
+                        Err(err) => {
+                            pending_data.clear();
+                            SarController::on_send_failure(&device_id, err).await;
+                        }
                     }
                 }
             },
@@ -1277,6 +1327,11 @@ mod tests {
             SarConfig::default(),
             SarLinkParams::ble(244),
         );
+        // 先放行握手帧 L1StartReq，再测数据帧本身在写出口被卡住
+        gate.add_permits(1);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
         sar.on_l1_packet(&start_rsp());
         sar.enqueue(vec![L2Channel::Pb as u8, 1]);
         let enqueue_deadline = sar.tx_queue[0].deadline;
@@ -1675,5 +1730,79 @@ mod tests {
         assert_eq!(packets[1].seq, 0);
         assert_eq!(packets[2].pkt_type, L1DataType::Data);
         assert_eq!(packets[2].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn control_ack_preempts_between_4k_data_slices() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let sent_batches = Arc::new(Mutex::new(Vec::<Vec<L1Packet>>::new()));
+        let sender: SendFn = {
+            let gate = gate.clone();
+            let sent_batches = sent_batches.clone();
+            Arc::new(move |frames| {
+                let gate = gate.clone();
+                let sent_batches = sent_batches.clone();
+                Box::pin(async move {
+                    gate.acquire().await.unwrap().forget();
+                    let decoded = frames
+                        .iter()
+                        .map(|b| L1Packet::from_bytes(b).unwrap())
+                        .collect();
+                    sent_batches.lock().unwrap().push(decoded);
+                    Ok(())
+                })
+            })
+        };
+        let mut sar = SarController::new(
+            tokio::runtime::Handle::current(),
+            sender,
+            "test_slice_preempt".to_string(),
+            TransportProfilerHandle::new(),
+            SarConfig::default(),
+            SarLinkParams::SPP,
+        );
+        gate.add_permits(1);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        sar.on_l1_packet(&start_rsp_with_win(32));
+        sent_batches.lock().unwrap().clear();
+
+        // Enqueue 4 large (2048B) L2 frames in one batch (~8.2 KiB total -> sliced at 4 KiB).
+        sar.enqueue_batch((0..4u8).map(|i| {
+            let mut p = vec![L2Channel::Canopus as u8, 2];
+            p.resize(2048, i);
+            p
+        }));
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        // First slice (1 frame = 2056 B, since 2 frames = 4112 B > 4096 B) is blocked on gate.
+        // Inject an incoming Canopus frame while frames 1..3 are still waiting in pending_data.
+        assert!(sar.on_l1_packet(&L1Packet::new(
+            L1DataType::Data,
+            false,
+            0,
+            vec![L2Channel::Canopus as u8, 2, 0x99],
+        )));
+
+        gate.add_permits(5);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        let batches = sent_batches.lock().unwrap();
+        assert_eq!(batches.len(), 5, "expected 4 data slices + 1 standalone ACK batch");
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].pkt_type, L1DataType::Data);
+        assert_eq!(batches[0][0].seq, 0);
+        // High-priority ACK must preempt right after slice 0, before slices 1..3!
+        assert_eq!(batches[1].len(), 1);
+        assert_eq!(batches[1][0].pkt_type, L1DataType::Ack);
+        assert_eq!(batches[1][0].seq, 0);
+        assert_eq!(batches[2][0].seq, 1);
+        assert_eq!(batches[3][0].seq, 2);
+        assert_eq!(batches[4][0].seq, 3);
     }
 }

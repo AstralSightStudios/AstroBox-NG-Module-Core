@@ -39,7 +39,7 @@ pub enum SendError {
 
 type SendFuture = Pin<Box<dyn Future<Output = Result<(), SendError>> + Send>>;
 type SendFn = Arc<dyn Fn(Vec<Vec<u8>>) -> SendFuture + Send + Sync>;
-const SPP_STREAM_SEND_COALESCE_CAP: usize = 60 * 1024;
+const SPP_STREAM_SEND_COALESCE_CAP: usize = 4 * 1024;
 
 #[derive(Component, serde::Serialize)]
 pub struct XiaomiDevice {
@@ -102,23 +102,29 @@ impl XiaomiDevice {
                     } else {
                         chunk_size_ble
                     };
+                    let spp_coalesce_cap = chunk_size_spp.min(SPP_STREAM_SEND_COALESCE_CAP).max(1);
 
                     let mut chunks = Vec::new();
                     if connect_type == ConnectType::SPP && data.len() > 1 {
-                        // RFCOMM/SPP is a pure byte stream: coalesce multiple L1 frames in one
-                        // SAR batch into contiguous writes up to `chunk_size_max` to cut write syscalls.
+                        // RFCOMM/SPP is a pure byte stream: coalesce small L1 frames in one
+                        // SAR batch into contiguous writes up to `spp_coalesce_cap` (4 KiB) to
+                        // amortize JNI/write overhead without letting one huge write block L1 ACKs.
                         let mut current = Vec::new();
                         for packet in data {
-                            if packet.len() > chunk_size_max {
+                            if packet.len() > spp_coalesce_cap {
                                 if !current.is_empty() {
                                     chunks.push(std::mem::take(&mut current));
                                 }
-                                chunks.extend(
-                                    packet.chunks(chunk_size_max).map(|chunk| chunk.to_vec()),
-                                );
+                                if packet.len() <= chunk_size_max {
+                                    chunks.push(packet);
+                                } else {
+                                    chunks.extend(
+                                        packet.chunks(chunk_size_max).map(|chunk| chunk.to_vec()),
+                                    );
+                                }
                             } else {
                                 if !current.is_empty()
-                                    && current.len() + packet.len() > chunk_size_max
+                                    && current.len() + packet.len() > spp_coalesce_cap
                                 {
                                     chunks.push(std::mem::take(&mut current));
                                 }
