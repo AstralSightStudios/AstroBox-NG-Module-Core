@@ -97,6 +97,39 @@ pub(crate) fn inspect_crpack(path: &Path) -> anyhow::Result<CrPackSummary> {
     inspect_crpack_archive(file)
 }
 
+fn register_entry_path(
+    files: &mut HashSet<String>,
+    dirs: &mut HashSet<String>,
+    relative_path: &str,
+    is_directory: bool,
+) -> anyhow::Result<()> {
+    for ancestor in path_ancestors(relative_path) {
+        ensure!(
+            !files.contains(ancestor),
+            "file-directory conflict in ZIP path: {relative_path}"
+        );
+        dirs.insert(ancestor.to_owned());
+    }
+    if is_directory {
+        ensure!(
+            !files.contains(relative_path),
+            "file-directory conflict in ZIP path: {relative_path}"
+        );
+        dirs.insert(relative_path.to_owned());
+    } else {
+        ensure!(
+            !files.contains(relative_path),
+            "duplicate ZIP path: {relative_path}"
+        );
+        ensure!(
+            !dirs.contains(relative_path),
+            "file-directory conflict in ZIP path: {relative_path}"
+        );
+        files.insert(relative_path.to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPackSummary> {
     let mut archive = ZipArchive::new(reader).context("CRPack must be a readable ZIP archive")?;
     ensure!(
@@ -136,19 +169,8 @@ pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Resul
             is_allowed_entry_type(entry.unix_mode(), is_directory),
             "ZIP symlinks and special entries are not allowed: {raw_path}"
         );
-        ensure!(
-            !files.contains(&relative_path) && !dirs.contains(&relative_path),
-            "duplicate ZIP path: {relative_path}"
-        );
-        for ancestor in path_ancestors(&relative_path) {
-            ensure!(
-                !files.contains(ancestor),
-                "file-directory conflict in ZIP path: {relative_path}"
-            );
-            dirs.insert(ancestor.to_owned());
-        }
+        register_entry_path(&mut files, &mut dirs, &relative_path, is_directory)?;
         if is_directory {
-            dirs.insert(relative_path);
             continue;
         }
 
@@ -180,7 +202,6 @@ pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Resul
         }
 
         max_relative_path = max_relative_path.max(relative_path.len());
-        files.insert(relative_path);
     }
 
     let manifest_bytes = manifest_bytes.context("CRPack must contain a root corona.json")?;
@@ -211,7 +232,8 @@ fn parse_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPack> {
     );
 
     let mut files = Vec::new();
-    let mut paths = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     let mut total_bytes = 0usize;
     let mut manifest_bytes = None;
 
@@ -241,10 +263,7 @@ fn parse_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPack> {
             is_allowed_entry_type(entry.unix_mode(), is_directory),
             "ZIP symlinks and special entries are not allowed: {raw_path}"
         );
-        ensure!(
-            paths.insert(relative_path.clone()),
-            "duplicate ZIP path: {relative_path}"
-        );
+        register_entry_path(&mut seen_files, &mut seen_dirs, &relative_path, is_directory)?;
         if is_directory {
             continue;
         }
@@ -617,5 +636,74 @@ mod tests {
         ]);
         assert!(is_crpack_archive(&bytes));
         assert!(parse_crpack_archive(Cursor::new(bytes)).is_ok());
+    }
+
+    #[test]
+    fn accepts_directory_entries_after_children_and_duplicate_directory_entries() {
+        let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("corona.json", options).unwrap();
+        writer.write_all(VALID_MANIFEST).unwrap();
+        writer
+            .start_file("app/settings/launcher.bin", options)
+            .unwrap();
+        writer.write_all(b"asset").unwrap();
+        // Explicit directory entries appearing after child files and repeated.
+        writer.add_directory("app/", options).unwrap();
+        writer.add_directory("app/", options).unwrap();
+        writer.add_directory("app/settings/", options).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let summary = inspect_crpack_archive(Cursor::new(&bytes)).unwrap();
+        assert_eq!(summary.theme_id, "dark");
+        assert_eq!(summary.file_count, 2);
+
+        let pack = parse_crpack_archive(Cursor::new(&bytes)).unwrap();
+        assert_eq!(pack.theme_id, "dark");
+        assert_eq!(pack.files.len(), 2);
+    }
+
+    #[test]
+    fn rejects_file_directory_conflicts_and_duplicate_files_in_inspect_and_parse() {
+        // File followed by child under same path
+        let file_then_child = zip_with_entries(&[
+            ("corona.json", VALID_MANIFEST),
+            ("app", b"not-a-dir"),
+            ("app/icon.bin", b"asset"),
+        ]);
+        assert!(inspect_crpack_archive(Cursor::new(&file_then_child)).is_err());
+        assert!(parse_crpack_archive(Cursor::new(&file_then_child)).is_err());
+
+        // Child followed by file colliding with ancestor dir
+        let child_then_file = zip_with_entries(&[
+            ("corona.json", VALID_MANIFEST),
+            ("app/icon.bin", b"asset"),
+            ("app", b"not-a-dir"),
+        ]);
+        assert!(inspect_crpack_archive(Cursor::new(&child_then_file)).is_err());
+        assert!(parse_crpack_archive(Cursor::new(&child_then_file)).is_err());
+
+        // File followed by explicit directory with same path
+        let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("corona.json", options).unwrap();
+        writer.write_all(VALID_MANIFEST).unwrap();
+        writer.start_file("app", options).unwrap();
+        writer.write_all(b"not-a-dir").unwrap();
+        writer.add_directory("app/", options).unwrap();
+        let file_then_dir = writer.finish().unwrap().into_inner();
+        assert!(inspect_crpack_archive(Cursor::new(&file_then_dir)).is_err());
+        assert!(parse_crpack_archive(Cursor::new(&file_then_dir)).is_err());
+
+        // Duplicate regular files still rejected
+        let dup_file = zip_with_entries(&[
+            ("corona.json", VALID_MANIFEST),
+            ("app/icon.bin", b"a"),
+            ("app/icon.bin", b"b"),
+        ]);
+        assert!(inspect_crpack_archive(Cursor::new(&dup_file)).is_err());
+        assert!(parse_crpack_archive(Cursor::new(&dup_file)).is_err());
     }
 }
