@@ -83,6 +83,7 @@ pub(crate) fn is_crpack_archive(data: &[u8]) -> bool {
 
 pub(crate) struct CrPackSummary {
     pub(crate) theme_id: String,
+    #[cfg(test)]
     pub(crate) file_count: usize,
     pub(crate) total_unpacked_bytes: usize,
 }
@@ -219,6 +220,7 @@ pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Resul
 
     Ok(CrPackSummary {
         theme_id,
+        #[cfg(test)]
         file_count: files.len(),
         total_unpacked_bytes: total_bytes,
     })
