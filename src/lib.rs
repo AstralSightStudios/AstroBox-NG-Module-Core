@@ -9,6 +9,8 @@ pub mod error;
 pub mod logger;
 pub mod models;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod ows;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rpc;
 pub mod tools;
 
