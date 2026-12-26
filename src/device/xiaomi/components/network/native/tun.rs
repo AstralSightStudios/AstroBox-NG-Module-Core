@@ -44,15 +44,16 @@ impl AsyncRead for MiWearTunDevice {
                 if let Some(capture) = self.capture.as_mut() {
                     let mut ethernet = hex_stream_to_bytes("000000000000a5a5a5a5a5a50800").unwrap();
                     ethernet.extend_from_slice(&packet);
-                    let packet = PcapPacket {
-                        timestamp: SystemTime::now()
+                    if let Ok(packet) = PcapPacket::new(
+                        SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default(),
-                        orig_len: ethernet.len() as u32,
-                        data: ethernet.into(),
-                    };
-                    if let Err(err) = capture.write_packet(&packet) {
-                        log::warn!("[MiWearTunDevice] failed to capture inbound packet: {err}");
+                        ethernet.len() as u32,
+                        ethernet,
+                    ) {
+                        if let Err(err) = capture.write_packet(&packet) {
+                            log::warn!("[MiWearTunDevice] failed to capture inbound packet: {err}");
+                        }
                     }
                 }
                 #[cfg(debug_assertions)]
@@ -102,15 +103,16 @@ impl AsyncWrite for MiWearTunDevice {
         if let Some(capture) = self.capture.as_mut() {
             let mut ethernet = hex_stream_to_bytes("a5a5a5a5a5a50000000000000800").unwrap();
             ethernet.extend_from_slice(buf);
-            let packet = PcapPacket {
-                timestamp: SystemTime::now()
+            if let Ok(packet) = PcapPacket::new(
+                SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default(),
-                orig_len: ethernet.len() as u32,
-                data: ethernet.into(),
-            };
-            if let Err(err) = capture.write_packet(&packet) {
-                log::warn!("[MiWearTunDevice] failed to capture outbound packet: {err}");
+                ethernet.len() as u32,
+                ethernet,
+            ) {
+                if let Err(err) = capture.write_packet(&packet) {
+                    log::warn!("[MiWearTunDevice] failed to capture outbound packet: {err}");
+                }
             }
         }
         if self.tx_send.send_item(outbound).is_err() {

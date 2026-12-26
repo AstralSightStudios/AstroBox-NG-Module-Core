@@ -4,11 +4,15 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
-use bevy_ecs::{component::Component, entity::Entity, world::World};
+use bevy_ecs::{
+    component::{Component, Mutable},
+    entity::Entity,
+    world::World,
+};
 
 use crate::device::vivo::transport::vscp::VscpMessage;
 
-pub trait VivoSystemExt: Component {
+pub trait VivoSystemExt: Component<Mutability = Mutable> {
     fn on_vivo_message(&mut self, message: &VscpMessage);
 }
 

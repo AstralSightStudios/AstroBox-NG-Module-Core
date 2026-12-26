@@ -1365,7 +1365,7 @@ mod tests {
         let expected_zip_bytes = {
             let file = std::fs::File::create(&zip_path).unwrap();
             let mut zip = zip::ZipWriter::new(file);
-            let stored = zip::write::FileOptions::default()
+            let stored = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file("corona.json", stored).unwrap();
             zip.write_all(MANIFEST).unwrap();
@@ -1696,7 +1696,7 @@ mod tests {
         let file = std::fs::File::create(&zip_path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
 
-        let options = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default();
         zip.start_file("corona.json", options).unwrap();
         zip.write_all(MANIFEST).unwrap();
         zip.start_file("app/test.bin", options).unwrap();

@@ -96,7 +96,7 @@ mod tests {
         {
             let cursor = std::io::Cursor::new(&mut buf);
             let mut zw = zip::ZipWriter::new(cursor);
-            let opts = zip::write::FileOptions::default()
+            let opts = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             use std::io::Write as _;
             zw.start_file("manifest.json", opts).unwrap();

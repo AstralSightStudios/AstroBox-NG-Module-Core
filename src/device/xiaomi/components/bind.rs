@@ -1,6 +1,6 @@
 use anyhow::{Context, bail, ensure};
-use hmac::{Hmac, Mac};
-use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint};
+use hmac::{Hmac, KeyInit, Mac};
+use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
 use pb::xiaomi::protocol::{self as proto, account::AccountId, account::Payload};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -53,18 +53,18 @@ impl Exchange {
     fn new() -> anyhow::Result<Self> {
         let secret = loop {
             let mut bytes = [0u8; 32];
-            getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("Random source failed: {e}"))?;
+            getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("Random source failed: {e}"))?;
             if let Ok(secret) = SecretKey::from_slice(&bytes) {
                 break secret;
             }
         };
         let mut app_random = [0u8; 16];
-        getrandom::getrandom(&mut app_random).map_err(|e| anyhow::anyhow!("Random source failed: {e}"))?;
+        getrandom::fill(&mut app_random).map_err(|e| anyhow::anyhow!("Random source failed: {e}"))?;
         Ok(Self { secret, app_random, keys: None })
     }
 
     fn public_key(&self) -> Vec<u8> {
-        self.secret.public_key().to_encoded_point(false).as_bytes()[1..].to_vec()
+        self.secret.public_key().to_sec1_point(false).as_bytes()[1..].to_vec()
     }
 
     fn verify(&mut self, verify: proto::bind_local::DeviceVerify) -> anyhow::Result<proto::bind_local::AppConfirm> {
