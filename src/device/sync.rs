@@ -1,10 +1,11 @@
 use crate::{
-    anyhow_site,
+    anyhow_site, bail_site,
     device::{
         Device, DeviceKind, vivo::components::sync::SyncSystem as VivoSyncSystem,
         xiaomi::components::sync::SyncSystem as XiaomiSyncSystem,
     },
     models::sync::TimeSyncProps,
+    ows::{OwsCommand, service as ows},
 };
 
 pub async fn sync_time(addr: String, props: TimeSyncProps) -> anyhow::Result<()> {
@@ -17,6 +18,17 @@ pub async fn sync_time(addr: String, props: TimeSyncProps) -> anyhow::Result<()>
             .await
         }
         DeviceKind::Vivo => with_vivo_sync_system(addr, move |sys| sys.sync_time(props)).await,
+        DeviceKind::Oplus => {
+            let use24_hour = !props.is_12_hour_format;
+            let zone = props.timezone.id;
+            ows::run_addr(
+                &addr,
+                OwsCommand::SyncTime { zone, use24_hour },
+            )
+            .await?
+            .into_json()?;
+            Ok(())
+        }
     }
 }
 
@@ -30,6 +42,7 @@ pub async fn set_language(addr: String, locale: String) -> anyhow::Result<()> {
             .await
         }
         DeviceKind::Vivo => with_vivo_sync_system(addr, move |sys| sys.set_language(locale)).await,
+        DeviceKind::Oplus => bail_site!("OWS 暂不支持语言同步"),
     }
 }
 

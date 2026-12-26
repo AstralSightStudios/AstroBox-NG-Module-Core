@@ -38,6 +38,7 @@ pub async fn install_vivo_quick_app_by_url(
         DeviceKind::Xiaomi => {
             anyhow::bail!("Xiaomi quick-app URL install is not supported by this endpoint")
         }
+        DeviceKind::Oplus => bail_site!("OWS 暂不支持通过 URL 安装快应用"),
     }
 }
 
@@ -56,6 +57,7 @@ pub async fn stop_vivo_quick_app_install(
         DeviceKind::Xiaomi => {
             anyhow::bail!("Xiaomi quick-app URL install is not supported by this endpoint")
         }
+        DeviceKind::Oplus => bail_site!("OWS 暂不支持停止快应用安装"),
     }
 }
 
@@ -74,6 +76,7 @@ pub async fn cancel_vivo_quick_app_install(
         DeviceKind::Xiaomi => {
             anyhow::bail!("Xiaomi quick-app URL install is not supported by this endpoint")
         }
+        DeviceKind::Oplus => bail_site!("OWS 暂不支持取消快应用安装"),
     }
 }
 

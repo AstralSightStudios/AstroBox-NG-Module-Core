@@ -10,6 +10,7 @@ use crate::{
         },
         xiaomi::components::info::InfoSystem as XiaomiInfoSystem,
     },
+    ows::{OwsCommand, service as ows},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +94,59 @@ pub async fn request_device_data_json(
     match kind {
         DeviceKind::Xiaomi => request_xiaomi_device_data_json(addr, data_type).await,
         DeviceKind::Vivo => request_vivo_device_data_json(addr, data_type).await,
+        DeviceKind::Oplus => request_oplus_device_data_json(addr, data_type).await,
+    }
+}
+
+async fn request_oplus_device_data_json(
+    addr: String,
+    data_type: DeviceDataType,
+) -> anyhow::Result<serde_json::Value> {
+    match data_type {
+        DeviceDataType::Info => {
+            let value = ows::run_addr(&addr, OwsCommand::Info)
+                .await?
+                .into_json()?;
+            let text = |key: &str| value[key].as_str().unwrap_or_default().to_string();
+            let info = DeviceInfoData {
+                serial_number: text("serial"),
+                firmware_version: text("software"),
+                imei: String::new(),
+                model: text("model"),
+                product_device: text("model"),
+                mac_address: Some(
+                    value["mac"]
+                        .as_str()
+                        .filter(|mac| !mac.trim().is_empty())
+                        .unwrap_or(&addr)
+                        .to_string(),
+                ),
+                version_type: None,
+                hard_version: None,
+                os_version: Some(text("ota")).filter(|value| !value.is_empty()),
+            };
+            serde_json::to_value(info).map_err(Into::into)
+        }
+        DeviceDataType::Status => {
+            let value = ows::run_addr(&addr, OwsCommand::Battery)
+                .await?
+                .into_json()?;
+            let capacity = i32::try_from(value["percent"].as_u64().unwrap_or(0)).unwrap_or(0);
+            let charging = value["charging"].as_bool().unwrap_or(false);
+            let status = DeviceStatusData {
+                battery: BatteryData {
+                    capacity,
+                    charge_status: Some(if charging {
+                        ChargeStatusData::Charging
+                    } else {
+                        ChargeStatusData::NotCharging
+                    }),
+                    charge_info: None,
+                },
+            };
+            serde_json::to_value(status).map_err(Into::into)
+        }
+        DeviceDataType::Storage => anyhow::bail!("OWS 暂不支持存储容量查询"),
     }
 }
 

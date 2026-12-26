@@ -4,6 +4,7 @@ mod negotiation;
 pub use negotiation::endpoint_answer;
 mod glyphix;
 mod services;
+pub mod service;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+
+pub use service::{
+    OwsCommand, OwsHandle, OwsOutput, OwsSessionInfo, OwsTransport, connect as connect_session,
+    next_session_id,
+};
 
 #[derive(Clone)]
 pub struct Bond {

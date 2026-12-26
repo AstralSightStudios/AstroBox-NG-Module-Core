@@ -1,12 +1,13 @@
 use tokio::sync::oneshot;
 
 use crate::{
-    anyhow_site,
+    anyhow_site, bail_site,
     asyncrt::{Duration, timeout},
     device::{
         Device, DeviceKind, vivo::components::resource::ResourceSystem as VivoResourceSystem,
         xiaomi::components::resource::ResourceSystem as XiaomiResourceSystem,
     },
+    ows::{OwsCommand, service as ows},
 };
 
 pub async fn request_watchface_list_json(addr: String) -> anyhow::Result<serde_json::Value> {
@@ -20,6 +21,10 @@ pub async fn request_watchface_list_json(addr: String) -> anyhow::Result<serde_j
             let rx = with_vivo_resource_system(addr, |sys| sys.request_watchface_list()).await?;
             let items = await_slot(rx, "Vivo watchface list response not received").await?;
             serde_json::to_value(items).map_err(Into::into)
+        }
+        DeviceKind::Oplus => {
+            let value = ows::run_addr(&addr, OwsCommand::Faces).await?.into_json()?;
+            Ok(value.get("items").cloned().unwrap_or(value))
         }
     }
 }
@@ -36,6 +41,10 @@ pub async fn request_quick_app_list_json(addr: String) -> anyhow::Result<serde_j
             let items = await_slot(rx, "Vivo quick app list response not received").await?;
             serde_json::to_value(items).map_err(Into::into)
         }
+        DeviceKind::Oplus => {
+            let value = ows::run_addr(&addr, OwsCommand::Apps).await?.into_json()?;
+            Ok(value.get("items").cloned().unwrap_or(value))
+        }
     }
 }
 
@@ -49,6 +58,7 @@ pub async fn request_dial_free_storage_json(addr: String) -> anyhow::Result<serd
             let free = await_slot(rx, "Vivo dial free storage response not received").await?;
             serde_json::to_value(free).map_err(Into::into)
         }
+        DeviceKind::Oplus => bail_site!("OWS watchface storage is not exposed by this endpoint"),
     }
 }
 

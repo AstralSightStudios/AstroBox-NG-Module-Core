@@ -72,6 +72,7 @@ pub mod xiaomi;
 pub enum DeviceKind {
     Xiaomi,
     Vivo,
+    Oplus,
 }
 
 impl Default for DeviceKind {
@@ -117,6 +118,7 @@ pub fn cleanup_device_state(kind: DeviceKind, addr: &str) {
     match kind {
         DeviceKind::Xiaomi => cleanup_cached_state(addr),
         DeviceKind::Vivo => vivo::cleanup_cached_state(addr),
+        DeviceKind::Oplus => {}
     }
 }
 
@@ -166,6 +168,9 @@ where
 {
     let binding = options.local_bind.is_some();
     match device_kind {
+        DeviceKind::Oplus => {
+            bail!("Oplus devices use the OWS session transport")
+        }
         DeviceKind::Vivo => {
             bail!(
                 "Vivo devices require create_vivo_device because they do not use Xiaomi authkey/SAR options"

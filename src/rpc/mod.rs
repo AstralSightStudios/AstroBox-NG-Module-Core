@@ -17,6 +17,7 @@
 
 mod device;
 mod media;
+mod oplus;
 mod transfer;
 
 use std::future::Future;
@@ -75,6 +76,7 @@ rpc_methods! {
     "vivo.quick_app.install_by_url" => device::vivo_quick_app_install_by_url;
     "vivo.quick_app.stop_install" => device::vivo_quick_app_stop_install;
     "vivo.quick_app.cancel_install" => device::vivo_quick_app_cancel_install;
+    "oplus.execute" => oplus::execute;
     "sync.time" => device::sync_time;
     "sync.language" => device::sync_language;
     "network.speed" => device::network_speed;
@@ -97,6 +99,7 @@ rpc_methods! {
     // 传输：安装、反向接收、日志、资源包
     "install.xiaomi" => transfer::install_xiaomi;
     "install.vivo" => transfer::install_vivo;
+    "install.oplus" => oplus::install;
     "mass.reverse_receive" => transfer::reverse_receive;
     "mass.clear_reverse_wait" => transfer::clear_reverse_wait;
     "report.device_log_export" => transfer::device_log_export;

@@ -15,6 +15,7 @@ use crate::{
             },
         },
     },
+    ows::{OwsCommand, service as ows},
 };
 
 pub async fn send_message(
@@ -39,6 +40,7 @@ pub async fn send_message(
                 .map_err(|_| anyhow_site!("Vivo cloud message send response not received"))??;
             Ok(())
         }
+        DeviceKind::Oplus => bail!("OWS 暂不支持向应用发送消息"),
     }
 }
 
@@ -52,6 +54,12 @@ pub async fn launch(addr: String, package_name: String, page: String) -> anyhow:
             bail!(
                 "vivo quick-app launch command is not implemented; use BID 47 cloud bridge when available"
             )
+        }
+        DeviceKind::Oplus => {
+            ows::run_addr(&addr, OwsCommand::GlyphixLaunch { id: package_name })
+                .await?
+                .into_json()?;
+            Ok(())
         }
     }
 }
@@ -68,6 +76,12 @@ pub async fn uninstall(addr: String, package_name: String) -> anyhow::Result<()>
                     .await?;
             rx.await
                 .map_err(|_| anyhow_site!("Vivo app uninstall response not received"))??;
+            Ok(())
+        }
+        DeviceKind::Oplus => {
+            ows::run_addr(&addr, OwsCommand::GlyphixRemove { id: package_name })
+                .await?
+                .into_json()?;
             Ok(())
         }
     }
