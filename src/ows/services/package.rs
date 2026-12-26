@@ -243,7 +243,7 @@ mod tests {
         let archive = |names: &[&str]| {
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
             for &name in names {
-                zip.start_file(name, zip::write::FileOptions::default())
+                zip.start_file(name, zip::write::FileOptions::<()>::default())
                     .unwrap();
                 zip.write_all(b"abc").unwrap();
             }

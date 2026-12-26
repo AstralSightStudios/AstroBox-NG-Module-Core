@@ -147,7 +147,8 @@ fn get_mwz_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
     // 1. 优先尝试从 description.xml 中读取 <_id> 或 <id>
     for i in 0..zip.len() {
         let Ok(mut entry) = zip.by_index(i) else { continue };
-        let lower = entry.name().to_ascii_lowercase();
+        let Ok(entry_name) = entry.name() else { continue };
+        let lower = entry_name.to_ascii_lowercase();
         if lower.ends_with("description.xml") {
             let mut text = String::new();
             if entry.read_to_string(&mut text).is_ok() {
@@ -166,7 +167,8 @@ fn get_mwz_watchface_id(data: &[u8], config: &ResConfig) -> Option<String> {
     // 2. 尝试从 manifest.xml 中读取 id="..."
     for i in 0..zip.len() {
         let Ok(mut entry) = zip.by_index(i) else { continue };
-        let lower = entry.name().to_ascii_lowercase();
+        let Ok(entry_name) = entry.name() else { continue };
+        let lower = entry_name.to_ascii_lowercase();
         if lower.ends_with("manifest.xml") {
             let mut text = String::new();
             if entry.read_to_string(&mut text).is_ok() {
@@ -192,7 +194,8 @@ fn read_mwz_inner_bin(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Option<Vec<u8
     for i in 0..zip.len() {
         let Ok(entry) = zip.by_index(i) else { continue };
         if entry.is_dir() { continue; }
-        let name = entry.name().to_ascii_lowercase();
+        let Ok(entry_name) = entry.name() else { continue };
+        let name = entry_name.to_ascii_lowercase();
         if name.ends_with(".bin") {
             if !name.contains('/') {
                 root_bin.get_or_insert(i);
@@ -322,12 +325,16 @@ pub fn set_watchface_id_vec(
         let mut entry = zip_in
             .by_index(i)
             .map_err(|e| format!("Failed to read zip entry {}: {}", i, e))?;
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("Failed to read zip entry name {}: {}", i, e))?
+            .into_owned();
         let mut content = Vec::with_capacity(entry.size() as usize);
         entry
             .read_to_end(&mut content)
-            .map_err(|e| format!("Failed to extract zip entry {}: {}", entry.name(), e))?;
+            .map_err(|e| format!("Failed to extract zip entry {}: {}", entry_name, e))?;
         entries.push(EntryData {
-            name: entry.name().to_string(),
+            name: entry_name,
             content,
             compression: entry.compression(),
             unix_mode: entry.unix_mode(),
@@ -368,7 +375,7 @@ pub fn set_watchface_id_vec(
     {
         let mut zip_out = zip::ZipWriter::new(&mut out_buf);
         for entry in entries {
-            let mut options = zip::write::FileOptions::default()
+            let mut options = zip::write::SimpleFileOptions::default()
                 .compression_method(entry.compression);
             if let Some(mode) = entry.unix_mode {
                 options = options.unix_permissions(mode);
@@ -467,7 +474,9 @@ fn is_miwear_ota(data: &[u8]) -> bool {
         return false;
     }
 
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+    let Ok(mut archive) =
+        zip::unstable::read::ZipIterable::try_new(Cursor::new(data), Default::default())
+    else {
         return false;
     };
 
@@ -476,15 +485,21 @@ fn is_miwear_ota(data: &[u8]) -> bool {
     let mut has_ddelta_ap_patch = false;
     let mut has_bsdiff_ap_patch = false;
 
-    for index in 0..archive.len() {
-        let Ok(file) = archive.by_index(index) else {
+    let Ok(mut files) = archive.files_with_cloned_reader(Default::default()) else {
+        return false;
+    };
+    while let Some(entry_res) = files.next() {
+        let Ok(file) = entry_res else {
             continue;
         };
-        let Some(name) = file.name().rsplit('/').next() else {
+        let Ok(entry_name) = file.name() else {
+            continue;
+        };
+        let Some(name) = entry_name.rsplit('/').next().map(str::to_owned) else {
             continue;
         };
 
-        match name {
+        match name.as_str() {
             "vela_ap.bin" => return true,
             "ota.sh" => has_ota_script = true,
             "vela_ota.bin" => has_ota_updater = true,
@@ -756,13 +771,35 @@ mod tests {
     fn zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let cursor = Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(cursor);
-        let options =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for (name, data) in entries {
-            writer.start_file(*name, options).unwrap();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut seen = std::collections::HashSet::new();
+        let mut rewrites: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (idx, (name, data)) in entries.iter().enumerate() {
+            if seen.insert(*name) {
+                writer.start_file(*name, options).unwrap();
+            } else {
+                let mut placeholder = name.as_bytes().to_vec();
+                placeholder[0] = b'~';
+                if placeholder.len() > 1 {
+                    placeholder[1] = b'0' + (idx as u8 % 10);
+                }
+                let ph_str = String::from_utf8(placeholder.clone()).unwrap();
+                writer.start_file(ph_str, options).unwrap();
+                rewrites.push((placeholder, name.as_bytes().to_vec()));
+            }
             writer.write_all(data).unwrap();
         }
-        writer.finish().unwrap().into_inner()
+        let mut bytes = writer.finish().unwrap().into_inner();
+        for (from, to) in rewrites {
+            let n = from.len();
+            for i in 0..=bytes.len().saturating_sub(n) {
+                if bytes[i..i + n] == from[..] {
+                    bytes[i..i + n].copy_from_slice(&to);
+                }
+            }
+        }
+        bytes
     }
 
     fn zip_with_entry(name: &str, data_len: usize) -> Vec<u8> {
@@ -1149,20 +1186,21 @@ mod tests {
 
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).unwrap();
+            let entry_name = entry.name().unwrap().into_owned();
             let mut content = Vec::new();
             entry.read_to_end(&mut content).unwrap();
 
-            if entry.name() == "description.xml" {
+            if entry_name == "description.xml" {
                 desc_found = true;
                 let text = String::from_utf8(content).unwrap();
                 assert!(text.contains("<_id>987654321012</_id>"));
-            } else if entry.name() == "manifest.xml" {
+            } else if entry_name == "manifest.xml" {
                 manifest_found = true;
                 let text = String::from_utf8(content).unwrap();
                 assert!(text.contains("id=\"987654321012\""));
-            } else if entry.name().ends_with(".bin") {
+            } else if entry_name.ends_with(".bin") {
                 bin_found = true;
-                assert_eq!(entry.name(), "987654321012.bin");
+                assert_eq!(entry_name, "987654321012.bin");
                 assert_eq!(get_bin_watchface_id(&content, &config), Some("987654321012".to_string()));
             }
         }
@@ -1241,10 +1279,13 @@ pub fn is_abp_archive(data: &[u8]) -> bool {
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
-        if file.name().ends_with('/') {
+        let Ok(entry_name) = file.name() else {
+            continue;
+        };
+        if entry_name.ends_with('/') {
             continue;
         }
-        let is_manifest = std::path::Path::new(file.name())
+        let is_manifest = std::path::Path::new(entry_name.as_ref())
             .file_name()
             .and_then(|n| n.to_str())
             .map(|n| n.eq_ignore_ascii_case("manifest.json"))

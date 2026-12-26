@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use bevy_ecs::component::Component;
+use bevy_ecs::component::{Component, Mutable};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -128,7 +128,7 @@ pub async fn call(method: &str, args: Value, progress: Option<Progress>) -> anyh
 /// 在 ECS 线程里对设备上的某个组件执行一次操作。
 pub(crate) async fn with_component<C, R, F>(addr: &str, what: &'static str, f: F) -> anyhow::Result<R>
 where
-    C: Component,
+    C: Component<Mutability = Mutable>,
     F: FnOnce(&mut C) -> anyhow::Result<R> + Send + 'static,
     R: Send + 'static,
 {

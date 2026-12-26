@@ -1,5 +1,5 @@
 use aes::Aes128;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use crc::{CRC_32_ISO_HDLC, Crc};
 
 use super::{VivoProtocolError, VivoProtocolResult};
@@ -31,7 +31,7 @@ pub fn aes_cbc_pkcs7_encrypt(
     let mut buffer = vec![0u8; plain.len() + 16];
     buffer[..plain.len()].copy_from_slice(plain);
     let out = cipher
-        .encrypt_padded_mut::<Pkcs7>(&mut buffer, plain.len())
+        .encrypt_padded::<Pkcs7>(&mut buffer, plain.len())
         .map_err(|_| VivoProtocolError::Crypto("AES-CBC padding failed"))?;
     Ok(out.to_vec())
 }
@@ -45,7 +45,7 @@ pub fn aes_cbc_pkcs7_decrypt(
         .map_err(|_| VivoProtocolError::Crypto("invalid AES key or IV"))?;
     let mut buffer = ciphertext.to_vec();
     let out = cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| VivoProtocolError::Crypto("AES-CBC decrypt failed"))?;
     Ok(out.to_vec())
 }

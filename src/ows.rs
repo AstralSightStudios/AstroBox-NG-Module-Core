@@ -56,7 +56,7 @@ pub trait Host: Send + Sync {
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut buffer = [0; N];
-    getrandom::getrandom(&mut buffer).map_err(|_| anyhow::anyhow!("无法生成 OAF 随机数"))?;
+    getrandom::fill(&mut buffer).map_err(|_| anyhow::anyhow!("无法生成 OAF 随机数"))?;
     Ok(buffer)
 }
 

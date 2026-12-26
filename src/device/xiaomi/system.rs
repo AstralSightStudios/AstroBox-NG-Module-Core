@@ -7,17 +7,21 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
-use bevy_ecs::{component::Component, entity::Entity, world::World};
+use bevy_ecs::{
+    component::{Component, Mutable},
+    entity::Entity,
+    world::World,
+};
 
 use crate::device::xiaomi::packet::v2::layer2::{L2Channel, L2OpCode};
 
 // 收L2包的System扩展trait
-pub trait XiaomiSystemExt: Component {
+pub trait XiaomiSystemExt: Component<Mutability = Mutable> {
     fn on_layer2_packet(&mut self, channel: L2Channel, opcode: L2OpCode, payload: &[u8]);
 }
 
 // 收PB包的System扩展trait，基于L2
-pub trait L2PbExt: Component {
+pub trait L2PbExt: Component<Mutability = Mutable> {
     fn on_pb_packet(&mut self, payload: WearPacket);
 }
 

@@ -56,7 +56,10 @@ pub(crate) fn is_crpack_archive(data: &[u8]) -> bool {
         let Ok(entry) = archive.by_index(index) else {
             continue;
         };
-        if !is_manifest_path(entry.name()) || entry.is_dir() {
+        let Ok(entry_name) = entry.name() else {
+            continue;
+        };
+        if !is_manifest_path(entry_name.as_ref()) || entry.is_dir() {
             continue;
         }
         if manifest_found
@@ -131,8 +134,35 @@ fn register_entry_path(
     Ok(())
 }
 
+fn reject_duplicate_regular_files<R: Read + Seek>(mut reader: R) -> anyhow::Result<R> {
+    let mut iter = zip::unstable::read::ZipIterable::try_new(&mut reader, Default::default())
+        .context("CRPack must be a readable ZIP archive")?;
+    let mut seen_files = HashSet::new();
+    for entry in iter.files().context("failed to read ZIP central directory")? {
+        let entry = entry.context("invalid ZIP central directory entry")?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_path = entry
+            .name()
+            .context("invalid ZIP entry path")?
+            .into_owned();
+        ensure!(
+            seen_files.insert(raw_path.clone()),
+            "duplicate ZIP path: {raw_path}"
+        );
+    }
+    drop(iter);
+    reader.rewind()?;
+    Ok(reader)
+}
+
 pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPackSummary> {
     let mut archive = ZipArchive::new(reader).context("CRPack must be a readable ZIP archive")?;
+    if archive.has_duplicate_names() {
+        let reader = reject_duplicate_regular_files(archive.into_inner())?;
+        archive = ZipArchive::new(reader).context("CRPack must be a readable ZIP archive")?;
+    }
     ensure!(
         archive.len() <= MAX_ARCHIVE_ENTRIES,
         "CRPack has too many ZIP entries"
@@ -148,7 +178,10 @@ pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Resul
         let mut entry = archive
             .by_index(index)
             .context("invalid or encrypted ZIP entry")?;
-        let raw_path = entry.name().to_owned();
+        let raw_path = entry
+            .name()
+            .context("invalid ZIP entry path")?
+            .into_owned();
         ensure!(
             !raw_path.contains('\\'),
             "invalid-path: ZIP paths must not contain backslashes"
@@ -228,6 +261,10 @@ pub(crate) fn inspect_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Resul
 
 fn parse_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPack> {
     let mut archive = ZipArchive::new(reader).context("CRPack must be a readable ZIP archive")?;
+    if archive.has_duplicate_names() {
+        let reader = reject_duplicate_regular_files(archive.into_inner())?;
+        archive = ZipArchive::new(reader).context("CRPack must be a readable ZIP archive")?;
+    }
     ensure!(
         archive.len() <= MAX_ARCHIVE_ENTRIES,
         "CRPack has too many ZIP entries"
@@ -243,7 +280,10 @@ fn parse_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPack> {
         let entry = archive
             .by_index(index)
             .context("invalid or encrypted ZIP entry")?;
-        let raw_path = entry.name();
+        let raw_path = entry
+            .name()
+            .context("invalid ZIP entry path")?
+            .into_owned();
         ensure!(
             !raw_path.contains('\\'),
             "invalid-path: ZIP paths must not contain backslashes"
@@ -253,10 +293,10 @@ fn parse_crpack_archive<R: Read + Seek>(reader: R) -> anyhow::Result<CrPack> {
             raw_path
                 .strip_suffix('/')
                 .context("invalid directory entry path")?
+                .to_owned()
         } else {
-            raw_path
-        }
-        .to_owned();
+            raw_path.clone()
+        };
         ensure!(
             valid_relative_path(&relative_path),
             "invalid-path: {raw_path}"
@@ -489,13 +529,38 @@ mod tests {
 
     fn zip_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
-        let options =
-            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, data) in entries {
-            writer.start_file(*name, options).unwrap();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
+        let mut seen = HashSet::new();
+        let mut rewrites: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (idx, (name, data)) in entries.iter().enumerate() {
+            if seen.insert(*name) {
+                writer.start_file(*name, options).unwrap();
+            } else {
+                // zip 9.x rejects duplicate entry names on write; synthesize a
+                // same-length placeholder and patch the raw ZIP bytes back so
+                // tests can still exercise malformed duplicate-entry archives.
+                let mut placeholder = name.as_bytes().to_vec();
+                placeholder[0] = b'~';
+                if placeholder.len() > 1 {
+                    placeholder[1] = b'0' + (idx as u8 % 10);
+                }
+                let ph_str = String::from_utf8(placeholder.clone()).unwrap();
+                writer.start_file(ph_str, options).unwrap();
+                rewrites.push((placeholder, name.as_bytes().to_vec()));
+            }
             writer.write_all(data).unwrap();
         }
-        writer.finish().unwrap().into_inner()
+        let mut bytes = writer.finish().unwrap().into_inner();
+        for (from, to) in rewrites {
+            let n = from.len();
+            for i in 0..=bytes.len().saturating_sub(n) {
+                if bytes[i..i + n] == from[..] {
+                    bytes[i..i + n].copy_from_slice(&to);
+                }
+            }
+        }
+        bytes
     }
 
     use zip::ZipWriter as ZipArchiveWriter;
@@ -613,8 +678,8 @@ mod tests {
     #[test]
     fn accepts_more_than_128_files_and_rejects_actual_size_overruns() {
         let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
-        let options =
-            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
         writer.start_file("corona.json", options).unwrap();
         writer.write_all(EMPTY_MAPPING_MANIFEST).unwrap();
         for index in 0..256 {
@@ -643,8 +708,8 @@ mod tests {
     #[test]
     fn accepts_directory_entries_after_children_and_duplicate_directory_entries() {
         let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
-        let options =
-            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
         writer.start_file("corona.json", options).unwrap();
         writer.write_all(VALID_MANIFEST).unwrap();
         writer
@@ -653,9 +718,14 @@ mod tests {
         writer.write_all(b"asset").unwrap();
         // Explicit directory entries appearing after child files and repeated.
         writer.add_directory("app/", options).unwrap();
-        writer.add_directory("app/", options).unwrap();
+        writer.add_directory("ap_/", options).unwrap();
         writer.add_directory("app/settings/", options).unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        for i in 0..=bytes.len().saturating_sub(4) {
+            if &bytes[i..i + 4] == b"ap_/" {
+                bytes[i..i + 4].copy_from_slice(b"app/");
+            }
+        }
 
         let summary = inspect_crpack_archive(Cursor::new(&bytes)).unwrap();
         assert_eq!(summary.theme_id, "dark");
@@ -688,8 +758,8 @@ mod tests {
 
         // File followed by explicit directory with same path
         let mut writer = ZipArchiveWriter::new(Cursor::new(Vec::new()));
-        let options =
-            zip::write::FileOptions::default().compression_method(CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
         writer.start_file("corona.json", options).unwrap();
         writer.write_all(VALID_MANIFEST).unwrap();
         writer.start_file("app", options).unwrap();

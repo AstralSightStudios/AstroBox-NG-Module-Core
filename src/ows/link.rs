@@ -5,7 +5,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::Sha512;
 use std::{
     collections::{HashMap, VecDeque},
@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 type Proof = Hmac<Sha512>;
 
 fn mac(key: &[u8], parts: &[&[u8]]) -> Proof {
-    let mut h = <Proof as Mac>::new_from_slice(key).expect("HMAC key");
+    let mut h = <Proof as HmacKeyInit>::new_from_slice(key).expect("HMAC key");
     for part in parts {
         h.update(part);
     }

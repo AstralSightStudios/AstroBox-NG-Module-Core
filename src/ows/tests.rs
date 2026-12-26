@@ -1,5 +1,5 @@
 use super::*;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha512;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
