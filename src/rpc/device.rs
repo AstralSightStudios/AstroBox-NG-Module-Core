@@ -288,6 +288,7 @@ pub async fn network_speed(args: Addr, _: Option<Progress>) -> anyhow::Result<Ne
                         read: speed.read,
                     })
                 }
+                DeviceKind::Oplus => anyhow::bail!("OWS 暂不支持网速统计"),
             }
         })
         .ok_or_else(|| anyhow!("Device not found"))?

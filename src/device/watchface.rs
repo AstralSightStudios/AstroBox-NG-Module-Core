@@ -20,6 +20,7 @@ use crate::{
         },
         xiaomi::packet::mass::MassDataType,
     },
+    ows::{OwsCommand, service as ows},
 };
 use pb::xiaomi::protocol;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,11 @@ pub async fn set_current(addr: String, watchface_id: String) -> anyhow::Result<(
                 .await?;
             await_watchface_response(rx, "Vivo set-current dial response not received").await?;
         }
+        DeviceKind::Oplus => {
+            ows::run_addr(&addr, OwsCommand::SwitchFace { id: watchface_id })
+                .await?
+                .into_json()?;
+        }
     }
     Ok(())
 }
@@ -62,6 +68,11 @@ pub async fn uninstall(addr: String, watchface_id: String) -> anyhow::Result<()>
                 with_vivo_watchface_system(addr, move |sys| sys.uninstall_watchface(&watchface_id))
                     .await?;
             await_watchface_response(rx, "Vivo uninstall dial response not received").await?;
+        }
+        DeviceKind::Oplus => {
+            ows::run_addr(&addr, OwsCommand::DeleteFace { id: watchface_id })
+                .await?
+                .into_json()?;
         }
     }
     Ok(())
@@ -443,6 +454,7 @@ pub async fn edit_watchface(
             Ok(EditResponseInfo::from(resp))
         }
         DeviceKind::Vivo => bail_site!("watchface edit is only supported on Xiaomi devices"),
+        DeviceKind::Oplus => bail_site!("OWS watchface editing is not supported"),
     }
 }
 
@@ -558,6 +570,9 @@ pub async fn get_watchface_support_data(addr: String) -> anyhow::Result<Vec<i32>
                 .map_err(|_| anyhow_site!("Xiaomi watchface support data not received"))?
         }
         DeviceKind::Vivo => {
+            bail_site!("watchface support data is only supported on Xiaomi devices")
+        }
+        DeviceKind::Oplus => {
             bail_site!("watchface support data is only supported on Xiaomi devices")
         }
     }
